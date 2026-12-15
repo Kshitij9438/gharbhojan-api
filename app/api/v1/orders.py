@@ -3,15 +3,16 @@ from decimal import Decimal, ROUND_HALF_UP
 import secrets
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.api.v1.customer import haversine_km
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
 from app.domain.dispatch import dispatch_next_delivery_offer, record_kitchen_incident
+from app.domain.geo import haversine_km, ist_today
+from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.domain.order_machine import (
     DomainRuleError,
     assert_payment_window_open,
@@ -33,6 +34,7 @@ from app.models import (
     KitchenIncidentType,
     Locality,
     MenuItem,
+    NotificationCategory,
     Order,
     OrderEvent,
     OrderItem,
@@ -53,9 +55,28 @@ from app.schemas.slice2 import (
     OrderOut,
     PaymentSelectRequest,
     PaymentSelectResponse,
+    RefundOut,
 )
 
 router = APIRouter(prefix="/orders", tags=["orders"])
+
+
+def _serialize_order(
+    order: Order,
+    role: UserRole,
+    *,
+    has_accepted_assignment: bool = False,
+) -> OrderOut:
+    """INT-004: Redact doorstep address & precise GPS coordinates for unauthorized roles."""
+    out = OrderOut.model_validate(order)
+    snap = dict(out.delivery_address_snapshot)
+    if role == UserRole.KITCHEN or (role == UserRole.DELIVERY and not has_accepted_assignment):
+        out.delivery_address_snapshot = {
+            "area": snap.get("area"),
+            "city": snap.get("city"),
+            "pincode": snap.get("pincode"),
+        }
+    return out
 
 
 async def _get_config(db: AsyncSession) -> PlatformConfig:
@@ -104,8 +125,19 @@ async def place_order(
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
-    if body.order_type != OrderType.IMMEDIATE and not body.scheduled_slot:
-        raise HTTPException(status_code=422, detail="scheduled_slot is required for scheduled or pre-order meals")
+    today_ist = ist_today()
+    if body.order_type == OrderType.IMMEDIATE:
+        service_date = today_ist
+    else:
+        if not body.scheduled_slot:
+            raise HTTPException(status_code=422, detail="scheduled_slot is required for scheduled or pre-order meals")
+        service_date = body.scheduled_date or (
+            today_ist if body.order_type == OrderType.SCHEDULED else today_ist + timedelta(days=1)
+        )
+        if service_date < today_ist:
+            raise HTTPException(status_code=422, detail="scheduled_date cannot be in the past")
+        if body.order_type == OrderType.PREORDER and service_date <= today_ist:
+            raise HTTPException(status_code=422, detail="Pre-orders must be scheduled for a future date (IST)")
 
     # 1. Validate customer address
     addr = (
@@ -118,12 +150,13 @@ async def place_order(
     if not addr or addr.latitude is None or addr.longitude is None:
         raise HTTPException(status_code=400, detail="Valid delivery address with coordinates is required")
 
-    # 2. Validate kitchen eligibility (FR-034, BR-002, BR-003)
+    # 2. Lock Kitchen row for serialized daily capacity enforcement & validate eligibility
     row = (
         await db.execute(
             select(Kitchen, Locality)
             .join(Locality, Kitchen.locality_id == Locality.id)
             .where(Kitchen.id == body.kitchen_id)
+            .with_for_update(of=Kitchen)
         )
     ).first()
     if not row:
@@ -139,20 +172,22 @@ async def place_order(
     if dist > float(locality.service_radius_km):
         raise HTTPException(status_code=400, detail="Delivery address is outside this kitchen's serviceable area")
 
-    # 3. Check daily capacity (FR-017)
+    # 3. Check IST service_date daily capacity under kitchen row lock (FR-017)
     now = utcnow()
-    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    today_count = (
+    day_count = (
         await db.execute(
             select(func.count(Order.id)).where(
                 Order.kitchen_id == kitchen.id,
-                Order.created_at >= day_start,
+                Order.service_date == service_date,
                 Order.status.notin_([OrderStatus.REJECTED, OrderStatus.CANCELLED]),
             )
         )
     ).scalar_one()
-    if today_count >= kitchen.daily_capacity:
-        raise HTTPException(status_code=400, detail="Kitchen has reached its daily order capacity")
+    if day_count >= kitchen.daily_capacity:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Kitchen has reached its daily order capacity for {service_date.isoformat()}",
+        )
 
     # 4. Validate single-kitchen items, availability & order-type publication (FR-018, FR-019, FR-029)
     requested_ids = {item.menu_item_id for item in body.items}
@@ -203,6 +238,7 @@ async def place_order(
         kitchen_id=kitchen.id,
         order_type=body.order_type,
         scheduled_slot=body.scheduled_slot,
+        service_date=service_date,
         delivery_address_snapshot={
             "label": addr.label,
             "line1": addr.line1,
@@ -234,16 +270,28 @@ async def place_order(
         ],
     )
     db.add(order)
+    await db.flush()
+
+    notif = await create_notification(
+        db,
+        user_id=kitchen.owner_id,
+        category=NotificationCategory.ORDER,
+        title=f"New order {order.order_code}",
+        body=f"Accept within {cfg.kitchen_accept_seconds}s.",
+        entity_type="order",
+        entity_id=str(order.id),
+    )
     await db.commit()
 
-    # Schedule authoritative 2-minute kitchen timeout job
     await request.app.state.arq.enqueue_job(
         "expire_unaccepted_order",
         str(order.id),
         _defer_by=timedelta(seconds=cfg.kitchen_accept_seconds),
     )
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
 
-    return await _load_order_full(db, order.id)
+    return _serialize_order(await _load_order_full(db, order.id), customer.role)
+
 
 @router.get("", response_model=list[OrderOut])
 async def list_orders(
@@ -262,6 +310,7 @@ async def list_orders(
         .limit(limit)
     )
 
+    has_accepted_assignment = False
     if user.role == UserRole.CUSTOMER:
         stmt = stmt.where(Order.customer_id == user.id)
     elif user.role == UserRole.KITCHEN:
@@ -270,11 +319,11 @@ async def list_orders(
             return []
         stmt = stmt.where(Order.kitchen_id == kitchen.id)
     elif user.role == UserRole.DELIVERY:
+        has_accepted_assignment = True
         stmt = stmt.join(DeliveryAssignment, DeliveryAssignment.order_id == Order.id).where(
             DeliveryAssignment.partner_id == user.id
         )
     else:
-        # Admin & Support can filter across orders for case lookup (FR-078)
         if kitchen_id:
             stmt = stmt.where(Order.kitchen_id == kitchen_id)
         if customer_id:
@@ -284,7 +333,9 @@ async def list_orders(
         stmt = stmt.where(Order.status == status_filter)
 
     rows = (await db.execute(stmt)).scalars().all()
-    return list(rows)
+    return [_serialize_order(o, user.role, has_accepted_assignment=has_accepted_assignment) for o in rows]
+
+
 @router.get("/{order_id}", response_model=OrderOut)
 async def get_order(
     order_id: uuid.UUID,
@@ -292,6 +343,8 @@ async def get_order(
     db: AsyncSession = Depends(get_db),
 ):
     order = await _load_order(db, order_id)
+    has_accepted_assignment = False
+
     if user.role == UserRole.CUSTOMER and order.customer_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied")
     if user.role == UserRole.KITCHEN:
@@ -315,12 +368,35 @@ async def get_order(
         ).scalar_one_or_none()
         if not has_assignment and not has_offer:
             raise HTTPException(status_code=403, detail="Access denied")
-    return order
+        has_accepted_assignment = has_assignment is not None
+
+    return _serialize_order(order, user.role, has_accepted_assignment=has_accepted_assignment)
+
+
+@router.get("/{order_id}/refunds", response_model=list[RefundOut])
+async def list_order_refunds(
+    order_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    order = await _load_order(db, order_id)
+    if user.role == UserRole.CUSTOMER and order.customer_id != user.id:
+        raise HTTPException(status_code=403, detail="Access denied")
+    if user.role == UserRole.KITCHEN:
+        await _assert_kitchen_owns_order(db, user, order)
+    if user.role == UserRole.DELIVERY:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    rows = (
+        await db.execute(select(Refund).where(Refund.order_id == order.id).order_by(Refund.created_at.desc()))
+    ).scalars().all()
+    return list(rows)
 
 
 @router.post("/{order_id}/cancel", response_model=OrderOut)
 async def customer_cancel_order(
     order_id: uuid.UUID,
+    request: Request,
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -338,8 +414,19 @@ async def customer_cancel_order(
             note="Cancelled by customer before kitchen acceptance",
         )
     )
+    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
+    notif = await create_notification(
+        db,
+        user_id=kitchen.owner_id,
+        category=NotificationCategory.ORDER,
+        title=f"Order {order.order_code} cancelled",
+        body="Customer cancelled the order before kitchen acceptance.",
+        entity_type="order",
+        entity_id=str(order.id),
+    )
     await db.commit()
-    return await _load_order_full(db, order.id)
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
+    return _serialize_order(await _load_order_full(db, order.id), customer.role)
 
 
 @router.post("/{order_id}/kitchen/accept", response_model=OrderOut)
@@ -365,7 +452,17 @@ async def accept_order(
                 incident_type=KitchenIncidentType.ACCEPTANCE_TIMEOUT,
                 cfg=cfg,
             )
+            exp_notif = await create_notification(
+                db,
+                user_id=order.customer_id,
+                category=NotificationCategory.ORDER,
+                title=f"Order {order.order_code} expired",
+                body="The kitchen did not respond within the acceptance window. No payment was taken.",
+                entity_type="order",
+                entity_id=str(order.id),
+            )
             await db.commit()
+            await enqueue_push_deliveries(request.app.state.arq, [exp_notif])
         raise
 
     db.add(
@@ -377,21 +474,31 @@ async def accept_order(
             note=f"Kitchen accepted; customer has {cfg.upi_payment_seconds}s to select COD or pay via UPI",
         )
     )
+    notif = await create_notification(
+        db,
+        user_id=order.customer_id,
+        category=NotificationCategory.ORDER,
+        title=f"Order {order.order_code} accepted",
+        body=f"Complete UPI payment or select COD within {cfg.upi_payment_seconds}s.",
+        entity_type="order",
+        entity_id=str(order.id),
+    )
     await db.commit()
 
-    # Schedule authoritative 5-minute payment expiry job
     await request.app.state.arq.enqueue_job(
         "expire_unpaid_order",
         str(order.id),
         _defer_by=timedelta(seconds=cfg.upi_payment_seconds),
     )
-    return await _load_order_full(db, order.id)
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
+    return _serialize_order(await _load_order_full(db, order.id), owner.role)
 
 
 @router.post("/{order_id}/kitchen/reject", response_model=OrderOut)
 async def reject_order(
     order_id: uuid.UUID,
     body: KitchenRejectOrCancelRequest,
+    request: Request,
     owner: User = Depends(require_roles(UserRole.KITCHEN)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -408,14 +515,25 @@ async def reject_order(
             note=f"Rejected by kitchen: {body.reason}",
         )
     )
+    notif = await create_notification(
+        db,
+        user_id=order.customer_id,
+        category=NotificationCategory.ORDER,
+        title=f"Order {order.order_code} declined",
+        body=f"Kitchen declined your order: {body.reason}",
+        entity_type="order",
+        entity_id=str(order.id),
+    )
     await db.commit()
-    return await _load_order_full(db, order.id)
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
+    return _serialize_order(await _load_order_full(db, order.id), owner.role)
 
 
 @router.post("/{order_id}/payment/select", response_model=PaymentSelectResponse)
 async def select_payment_method(
     order_id: uuid.UUID,
     body: PaymentSelectRequest,
+    request: Request,
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -434,6 +552,7 @@ async def select_payment_method(
 
     cfg = await _get_config(db)
     provider_ref: str | None = None
+    notifs = []
 
     if body.method == PaymentMethod.COD:
         completed_count = (
@@ -444,6 +563,18 @@ async def select_payment_method(
             )
         ).scalar_one()
         validate_cod_eligibility(order, customer, completed_count, cfg, now)
+
+        prior_upi = (
+            await db.execute(
+                select(Payment).where(
+                    Payment.order_id == order.id,
+                    Payment.method == PaymentMethod.UPI,
+                    Payment.status == PaymentStatus.PENDING,
+                )
+            )
+        ).scalars().all()
+        for p in prior_upi:
+            p.status = PaymentStatus.EXPIRED
 
         order.payment_method = PaymentMethod.COD
         order.payment_status = PaymentStatus.COD_SELECTED
@@ -465,8 +596,19 @@ async def select_payment_method(
                 note="Cash on Delivery selected; kitchen unlocked to start preparation",
             )
         )
+        kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
+        notifs.append(
+            await create_notification(
+                db,
+                user_id=kitchen.owner_id,
+                category=NotificationCategory.PAYMENT,
+                title=f"Order {order.order_code} confirmed (COD)",
+                body="Customer selected Cash on Delivery. You may begin preparation.",
+                entity_type="order",
+                entity_id=str(order.id),
+            )
+        )
     else:
-        # UPI intent created — stays PAYMENT_PENDING until verified server-to-server webhook (FR-046)
         provider_ref = f"UPI_DEV_{secrets.token_hex(6).upper()}"
         order.payment_method = PaymentMethod.UPI
         order.payment_status = PaymentStatus.PENDING
@@ -490,12 +632,17 @@ async def select_payment_method(
         )
 
     await db.commit()
-    return PaymentSelectResponse(order=await _load_order_full(db, order.id), provider_reference=provider_ref)
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
+    return PaymentSelectResponse(
+        order=_serialize_order(await _load_order_full(db, order.id), customer.role),
+        provider_reference=provider_ref,
+    )
 
 
 @router.post("/{order_id}/kitchen/prepare", response_model=OrderOut)
 async def start_preparing(
     order_id: uuid.UUID,
+    request: Request,
     owner: User = Depends(require_roles(UserRole.KITCHEN)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -512,14 +659,25 @@ async def start_preparing(
             note=f"Kitchen started preparing (est. {order.prep_estimate_mins} mins)",
         )
     )
+    notif = await create_notification(
+        db,
+        user_id=order.customer_id,
+        category=NotificationCategory.ORDER,
+        title=f"Order {order.order_code} is being prepared",
+        body=f"Estimated preparation time: {order.prep_estimate_mins} mins.",
+        entity_type="order",
+        entity_id=str(order.id),
+    )
     await db.commit()
-    return await _load_order_full(db, order.id)
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
+    return _serialize_order(await _load_order_full(db, order.id), owner.role)
 
 
 @router.post("/{order_id}/kitchen/delay", response_model=OrderOut)
 async def report_prep_delay(
     order_id: uuid.UUID,
     body: KitchenDelayRequest,
+    request: Request,
     owner: User = Depends(require_roles(UserRole.KITCHEN)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -539,8 +697,18 @@ async def report_prep_delay(
             note=f"Kitchen delay reported: {body.revised_prep_mins} mins — {body.delay_note}",
         )
     )
+    notif = await create_notification(
+        db,
+        user_id=order.customer_id,
+        category=NotificationCategory.ORDER,
+        title=f"Preparation delay on {order.order_code}",
+        body=f"Revised prep time: {body.revised_prep_mins} mins — {body.delay_note}",
+        entity_type="order",
+        entity_id=str(order.id),
+    )
     await db.commit()
-    return await _load_order_full(db, order.id)
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
+    return _serialize_order(await _load_order_full(db, order.id), owner.role)
 
 
 @router.post("/{order_id}/kitchen/ready", response_model=OrderOut)
@@ -566,13 +734,14 @@ async def mark_ready_for_pickup(
     cfg = await _get_config(db)
     await dispatch_next_delivery_offer(db, order=order, cfg=cfg, arq_pool=request.app.state.arq)
     await db.commit()
-    return await _load_order_full(db, order.id)
+    return _serialize_order(await _load_order_full(db, order.id), owner.role)
 
 
 @router.post("/{order_id}/kitchen/cancel", response_model=OrderOut)
 async def kitchen_cancel_after_accept(
     order_id: uuid.UUID,
     body: KitchenRejectOrCancelRequest,
+    request: Request,
     owner: User = Depends(require_roles(UserRole.KITCHEN)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -580,20 +749,31 @@ async def kitchen_cancel_after_accept(
     await _assert_kitchen_owns_order(db, owner, order)
 
     needs_refund = kitchen_cancel_post_acceptance(order, body.reason)
+    refund_id: str | None = None
+
     if needs_refund:
         paid_payment = (
             await db.execute(
                 select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
             )
         ).scalars().first()
-        db.add(
-            Refund(
-                order_id=order.id,
-                payment_id=paid_payment.id if paid_payment else None,
-                amount=order.total_amount,
-                reason=f"Full refund — kitchen cancelled after acceptance: {body.reason}",
-            )
+        refund = Refund(
+            order_id=order.id,
+            payment_id=paid_payment.id if paid_payment else None,
+            amount=order.total_amount,
+            reason=f"Full refund — kitchen cancelled after acceptance: {body.reason}",
         )
+        db.add(refund)
+        await db.flush()
+        refund_id = str(refund.id)
+    else:
+        pending_payments = (
+            await db.execute(
+                select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PENDING)
+            )
+        ).scalars().all()
+        for p in pending_payments:
+            p.status = PaymentStatus.EXPIRED
 
     db.add(
         OrderEvent(
@@ -613,5 +793,19 @@ async def kitchen_cancel_after_accept(
         incident_type=KitchenIncidentType.POST_ACCEPTANCE_CANCEL,
         cfg=cfg,
     )
+    notif = await create_notification(
+        db,
+        user_id=order.customer_id,
+        category=NotificationCategory.ORDER,
+        title=f"Order {order.order_code} cancelled by kitchen",
+        body=f"{body.reason}." + (" Full refund initiated." if needs_refund else ""),
+        entity_type="order",
+        entity_id=str(order.id),
+    )
     await db.commit()
-    return await _load_order_full(db, order.id)
+
+    if refund_id:
+        await request.app.state.arq.enqueue_job("process_refund", refund_id)
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
+
+    return _serialize_order(await _load_order_full(db, order.id), owner.role)

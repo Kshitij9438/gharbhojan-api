@@ -1,0 +1,165 @@
+from datetime import datetime
+from decimal import Decimal
+import uuid
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.models import (
+    AccountStatus,
+    DocumentVerificationStatus,
+    FoodCategory,
+    NotificationCategory,
+    UserRole,
+)
+from app.schemas.slice4 import TicketOut
+
+
+class ORMBase(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+# --- User Profile & Preferences (FR-006, FR-092) ---
+class UserProfileUpdate(BaseModel):
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    email: str | None = None
+    notifications_enabled: bool | None = None
+    subscription_reminders: bool | None = None
+
+
+# --- Admin Config (NFR-016, FR-081, FR-095) ---
+class PlatformConfigOut(ORMBase):
+    commission_rate: Decimal
+    kitchen_accept_seconds: int
+    upi_payment_seconds: int
+    max_cod_amount: Decimal
+    cod_require_prepaid_first_order: bool
+    cod_max_failed_before_suspend: int
+    cod_suspension_days: int
+    delivery_offer_seconds: int
+    delivery_base_payout: Decimal
+    delivery_per_km_payout: Decimal
+    kitchen_incident_warn_limit: int
+    kitchen_incident_suspend_limit: int
+
+
+class PlatformConfigUpdate(BaseModel):
+    commission_rate: Decimal | None = Field(default=None, ge=Decimal("0.0000"), le=Decimal("0.5000"))
+    kitchen_accept_seconds: int | None = Field(default=None, ge=30, le=600)
+    upi_payment_seconds: int | None = Field(default=None, ge=60, le=1800)
+    max_cod_amount: Decimal | None = Field(default=None, ge=Decimal("0.00"), le=Decimal("50000.00"))
+    cod_require_prepaid_first_order: bool | None = None
+    cod_max_failed_before_suspend: int | None = Field(default=None, ge=1, le=20)
+    cod_suspension_days: int | None = Field(default=None, ge=1, le=365)
+    delivery_offer_seconds: int | None = Field(default=None, ge=15, le=300)
+    delivery_base_payout: Decimal | None = Field(default=None, ge=Decimal("0.00"), le=Decimal("500.00"))
+    delivery_per_km_payout: Decimal | None = Field(default=None, ge=Decimal("0.00"), le=Decimal("100.00"))
+    kitchen_incident_warn_limit: int | None = Field(default=None, ge=1, le=10)
+    kitchen_incident_suspend_limit: int | None = Field(default=None, ge=2, le=20)
+    reason: str = Field(min_length=3, max_length=300)
+
+
+class LocalityUpdate(BaseModel):
+    service_radius_km: Decimal | None = Field(default=None, gt=0, le=50)
+    base_delivery_fee: Decimal | None = Field(default=None, ge=0)
+    per_km_delivery_fee: Decimal | None = Field(default=None, ge=0)
+    is_active: bool | None = None
+    reason: str = Field(min_length=3, max_length=300)
+
+
+# --- Admin Account Provisioning & Moderation (FR-003, FR-083) ---
+class AdminUserCreateRequest(BaseModel):
+    role: UserRole
+    full_name: str = Field(min_length=2, max_length=120)
+    phone: str = Field(min_length=8, max_length=20)
+    email: str | None = None
+    password: str = Field(min_length=8, max_length=128)
+    vehicle_type: str | None = None
+    vehicle_number: str | None = None
+    current_lat: Decimal | None = None
+    current_lng: Decimal | None = None
+
+
+class UserStatusUpdateRequest(BaseModel):
+    status: AccountStatus
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class DocumentReviewRequest(BaseModel):
+    status: DocumentVerificationStatus
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class AdminDashboardOut(BaseModel):
+    orders_by_status: dict[str, int]
+    pending_kitchen_applications: int
+    active_kitchens: int
+    online_delivery_partners: int
+    open_support_tickets: int
+    pending_refunds: int
+    pending_ledger_payable: Decimal
+
+
+# --- Kitchen Profile & Menu Editing (FR-014, FR-015) ---
+class KitchenProfileUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=3, max_length=140)
+    owner_bio: str | None = None
+    cover_image_url: str | None = None
+    cuisines: list[str] | None = Field(default=None, min_length=1)
+    specialty: str | None = Field(default=None, max_length=160)
+    operating_days: list[str] | None = None
+
+
+class MenuItemUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=140)
+    description: str | None = None
+    image_url: str | None = None
+    price: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
+    category: FoodCategory | None = None
+    cuisine: str | None = None
+    is_veg: bool | None = None
+    is_available: bool | None = None
+    prep_time_mins: int | None = Field(default=None, ge=5, le=180)
+    portion_info: str | None = None
+    allowed_order_types: list[str] | None = None
+    meal_slots: list[str] | None = None
+
+
+# --- Manual Ledger Adjustment (FR-087) ---
+class LedgerAdjustmentRequest(BaseModel):
+    kitchen_id: uuid.UUID
+    amount: Decimal = Field(max_digits=10, decimal_places=2)
+    description: str = Field(min_length=3, max_length=250)
+
+
+# --- Notifications (FR-090 to FR-093) ---
+class NotificationOut(ORMBase):
+    id: uuid.UUID
+    category: NotificationCategory
+    title: str
+    body: str
+    entity_type: str | None
+    entity_id: str | None
+    push_eligible: bool
+    push_delivered_at: datetime | None
+    is_read: bool
+    read_at: datetime | None
+    created_at: datetime
+
+
+# --- Support Ticket Notes & Search (FR-077, FR-078) ---
+class TicketNoteCreate(BaseModel):
+    body: str = Field(min_length=2, max_length=2000)
+    is_internal: bool = False
+
+
+class TicketNoteOut(ORMBase):
+    id: uuid.UUID
+    author_id: uuid.UUID
+    author_role: str
+    body: str
+    is_internal: bool
+    created_at: datetime
+
+
+class TicketDetailOut(TicketOut):
+    notes: list[TicketNoteOut]

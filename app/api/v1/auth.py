@@ -19,6 +19,7 @@ from app.schemas.slice1 import (
     TokenResponse,
     UserOut,
 )
+from app.schemas.patch3 import UserProfileUpdate
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -85,3 +86,23 @@ async def list_addresses(
         await db.execute(select(CustomerAddress).where(CustomerAddress.user_id == user.id))
     ).scalars().all()
     return list(rows)
+@router.patch("/me", response_model=UserOut)
+async def update_my_profile(
+    body: UserProfileUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-006 & FR-092: Update profile details and notification preferences."""
+    updates = body.model_dump(exclude_unset=True)
+    if "email" in updates and updates["email"] is not None and updates["email"] != user.email:
+        conflict = (
+            await db.execute(select(User).where(User.email == updates["email"], User.id != user.id))
+        ).scalar_one_or_none()
+        if conflict:
+            raise HTTPException(status_code=409, detail="Email is already in use")
+
+    for field, value in updates.items():
+        setattr(user, field, value)
+    await db.commit()
+    await db.refresh(user)
+    return user

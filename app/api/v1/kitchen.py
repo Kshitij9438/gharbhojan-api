@@ -28,6 +28,7 @@ from app.schemas.slice1 import (
 )
 from sqlalchemy.orm import selectinload
 from app.schemas.bridges import KitchenMeOut, KitchenOwnerProfileOut, VerificationDocOut
+from app.schemas.patch3 import KitchenProfileUpdate, MenuItemUpdate 
 
 router = APIRouter(prefix="/kitchen", tags=["kitchen"])
 
@@ -229,3 +230,70 @@ async def get_my_kitchen(
         documents=[VerificationDocOut.model_validate(d) for d in (latest_app.documents if latest_app else [])],
         menu_items=[MenuItemOut.model_validate(m) for m in menu_items],
     )
+
+@router.patch("/profile", response_model=KitchenOwnerProfileOut)
+async def update_kitchen_profile(
+    body: KitchenProfileUpdate,
+    user: User = Depends(require_roles(UserRole.KITCHEN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-014: Edit kitchen storefront metadata."""
+    kitchen = await _get_owner_kitchen(db, user.id)
+    for field, value in body.model_dump(exclude_unset=True).items():
+        setattr(kitchen, field, value)
+    await db.commit()
+    await db.refresh(kitchen)
+    return kitchen
+
+
+@router.patch("/menu/{item_id}", response_model=MenuItemOut)
+async def update_menu_item(
+    item_id: uuid.UUID,
+    body: MenuItemUpdate,
+    user: User = Depends(require_roles(UserRole.KITCHEN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-015: Edit menu item details (existing order snapshots remain untouched)."""
+    kitchen = await _get_owner_kitchen(db, user.id)
+    item = (
+        await db.execute(
+            select(MenuItem).where(
+                MenuItem.id == item_id,
+                MenuItem.kitchen_id == kitchen.id,
+                MenuItem.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="Menu item not found")
+
+    for field, value in body.model_dump(exclude_unset=True).items():
+        setattr(item, field, value)
+    await db.commit()
+    await db.refresh(item)
+    return item
+
+
+@router.delete("/menu/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def deactivate_menu_item(
+    item_id: uuid.UUID,
+    user: User = Depends(require_roles(UserRole.KITCHEN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-015: Soft-deactivate a menu item to preserve historical order integrity."""
+    kitchen = await _get_owner_kitchen(db, user.id)
+    item = (
+        await db.execute(
+            select(MenuItem).where(
+                MenuItem.id == item_id,
+                MenuItem.kitchen_id == kitchen.id,
+                MenuItem.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="Menu item not found")
+
+    item.is_active = False
+    item.is_available = False
+    await db.commit()

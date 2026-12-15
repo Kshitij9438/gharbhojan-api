@@ -1,25 +1,62 @@
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+import hashlib
+import hmac
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.audit import record_audit
 from app.core.config import settings
 from app.core.database import get_db
-from app.models import Order, OrderEvent, OrderStatus, Payment, PaymentStatus
+from app.domain.notifications import create_notification, enqueue_push_deliveries
+from app.models import (
+    CustomerSubscription,
+    Kitchen,
+    KitchenLedgerEntry,
+    LedgerEntryType,
+    NotificationCategory,
+    Order,
+    OrderEvent,
+    OrderStatus,
+    Payment,
+    PaymentStatus,
+    PayoutStatus,
+    PlatformConfig,
+    Refund,
+    SubscriptionStatus,
+)
 from app.schemas.slice2 import UpiWebhookPayload
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
 
+def _verify_hmac_signature(raw_body: bytes, signature_header: str) -> None:
+    expected = hmac.new(
+        settings.upi_webhook_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    provided = signature_header.removeprefix("sha256=").strip()
+    if not hmac.compare_digest(expected, provided):
+        raise HTTPException(status_code=401, detail="Invalid webhook HMAC signature")
+
+
 @router.post("/upi")
 async def upi_payment_webhook(
-    body: UpiWebhookPayload,
-    x_webhook_secret: str = Header(..., alias="X-Webhook-Secret"),
+    request: Request,
+    x_webhook_signature: str = Header(..., alias="X-Webhook-Signature"),
     db: AsyncSession = Depends(get_db),
 ):
-    if x_webhook_secret != settings.upi_webhook_secret:
-        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    raw_body = await request.body()
+    _verify_hmac_signature(raw_body, x_webhook_signature)
+
+    try:
+        body = UpiWebhookPayload.model_validate_json(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
     payment = (
         await db.execute(
@@ -29,46 +66,220 @@ async def upi_payment_webhook(
     if not payment:
         raise HTTPException(status_code=404, detail="Payment reference not found")
 
-    # Idempotency guard (FR-049, NFR-008): repeated delivery is a safe no-op
-    if payment.status in (PaymentStatus.PAID, PaymentStatus.FAILED):
+    # Idempotency guard (FR-049, NFR-008)
+    if payment.status == PaymentStatus.PAID:
+        return {"status": "already_processed", "payment_status": payment.status.value}
+    if payment.status == PaymentStatus.FAILED and body.status == "failed":
         return {"status": "already_processed", "payment_status": payment.status.value}
 
-    order = (
-        await db.execute(select(Order).where(Order.id == payment.order_id).with_for_update())
-    ).scalar_one()
+    # Verify gateway-reported amount matches expected payment amount
+    expected_amt = payment.amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    received_amt = body.amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if received_amt != expected_amt:
+        record_audit(
+            db,
+            actor=None,
+            action="payment.amount_mismatch",
+            target_type="payment",
+            target_id=str(payment.id),
+            reason=f"Expected {expected_amt}, received {received_amt}",
+            details={"provider_reference": body.provider_reference},
+        )
+        await db.commit()
+        raise HTTPException(status_code=422, detail="Payment amount mismatch")
 
     now = datetime.now(timezone.utc)
-    if body.status == "succeeded":
-        if order.status != OrderStatus.PAYMENT_PENDING:
-            # Late webhook after order already expired/cancelled — record for refund/reconciliation
+    refund_to_process_id: str | None = None
+    notifs = []
+
+    # --- Branch 1: Order Payment ---
+    if payment.order_id is not None:
+        order = (
+            await db.execute(select(Order).where(Order.id == payment.order_id).with_for_update())
+        ).scalar_one()
+
+        if body.status == "succeeded":
+            if order.status != OrderStatus.PAYMENT_PENDING:
+                payment.status = PaymentStatus.PAID
+                payment.verified_at = now
+                existing_refund = (
+                    await db.execute(select(Refund).where(Refund.payment_id == payment.id))
+                ).scalar_one_or_none()
+                if not existing_refund:
+                    refund = Refund(
+                        order_id=order.id,
+                        payment_id=payment.id,
+                        amount=payment.amount,
+                        reason=f"Auto-refund: late/conflicting UPI payment received while order was '{order.status.value}'",
+                    )
+                    db.add(refund)
+                    await db.flush()
+                    refund_to_process_id = str(refund.id)
+                    db.add(
+                        OrderEvent(
+                            order_id=order.id,
+                            status=order.status,
+                            actor_role="payment_gateway",
+                            note=f"Late/conflicting UPI payment ({payment.provider_reference}) auto-queued for full refund",
+                        )
+                    )
+                await db.commit()
+                if refund_to_process_id:
+                    await request.app.state.arq.enqueue_job("process_refund", refund_to_process_id)
+                return {
+                    "status": "late_payment_refund_initiated",
+                    "order_status": order.status.value,
+                    "refund_id": refund_to_process_id,
+                }
+
             payment.status = PaymentStatus.PAID
             payment.verified_at = now
+            order.payment_status = PaymentStatus.PAID
+            order.status = OrderStatus.PAYMENT_CONFIRMED
+            db.add(
+                OrderEvent(
+                    order_id=order.id,
+                    status=OrderStatus.PAYMENT_CONFIRMED,
+                    actor_role="payment_gateway",
+                    note=f"UPI payment verified (ref: {payment.provider_reference})",
+                )
+            )
+            kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
+            notifs.append(
+                await create_notification(
+                    db,
+                    user_id=order.customer_id,
+                    category=NotificationCategory.PAYMENT,
+                    title=f"Payment confirmed for {order.order_code}",
+                    body=f"UPI payment of ₹{payment.amount} verified. Kitchen can now begin preparation.",
+                    entity_type="order",
+                    entity_id=str(order.id),
+                )
+            )
+            notifs.append(
+                await create_notification(
+                    db,
+                    user_id=kitchen.owner_id,
+                    category=NotificationCategory.PAYMENT,
+                    title=f"Payment verified for {order.order_code}",
+                    body="UPI payment confirmed. You may begin preparing the meal.",
+                    entity_type="order",
+                    entity_id=str(order.id),
+                )
+            )
+        else:
+            payment.status = PaymentStatus.FAILED
+            if order.status == OrderStatus.PAYMENT_PENDING:
+                order.payment_status = PaymentStatus.FAILED
+            db.add(
+                OrderEvent(
+                    order_id=order.id,
+                    status=order.status,
+                    actor_role="payment_gateway",
+                    note=f"UPI payment failed (ref: {payment.provider_reference})",
+                )
+            )
+            notifs.append(
+                await create_notification(
+                    db,
+                    user_id=order.customer_id,
+                    category=NotificationCategory.PAYMENT,
+                    title=f"UPI payment failed for {order.order_code}",
+                    body="Please retry payment or select COD before your payment window expires.",
+                    entity_type="order",
+                    entity_id=str(order.id),
+                )
+            )
+
+        await db.commit()
+        await enqueue_push_deliveries(request.app.state.arq, notifs)
+        return {"status": "processed", "order_status": order.status.value, "payment_status": payment.status.value}
+
+    # --- Branch 2: Subscription Full-Plan Payment ---
+    sub = (
+        await db.execute(
+            select(CustomerSubscription)
+            .where(CustomerSubscription.id == payment.subscription_id)
+            .with_for_update()
+        )
+    ).scalar_one()
+
+    if body.status == "succeeded":
+        if sub.status != SubscriptionStatus.PENDING_PAYMENT:
+            payment.status = PaymentStatus.PAID
+            payment.verified_at = now
+            existing_refund = (
+                await db.execute(select(Refund).where(Refund.payment_id == payment.id))
+            ).scalar_one_or_none()
+            if not existing_refund:
+                refund = Refund(
+                    subscription_id=sub.id,
+                    payment_id=payment.id,
+                    amount=payment.amount,
+                    reason=f"Auto-refund: late UPI payment for subscription in state '{sub.status.value}'",
+                )
+                db.add(refund)
+                await db.flush()
+                refund_to_process_id = str(refund.id)
             await db.commit()
-            return {"status": "late_payment_flagged", "order_status": order.status.value}
+            if refund_to_process_id:
+                await request.app.state.arq.enqueue_job("process_refund", refund_to_process_id)
+            return {
+                "status": "late_subscription_payment_refund_initiated",
+                "subscription_status": sub.status.value,
+                "refund_id": refund_to_process_id,
+            }
 
         payment.status = PaymentStatus.PAID
         payment.verified_at = now
-        order.payment_status = PaymentStatus.PAID
-        order.status = OrderStatus.PAYMENT_CONFIRMED
+        sub.status = SubscriptionStatus.ACTIVE
+
+        cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
+        rate = cfg.commission_rate if cfg else Decimal("0.1200")
+        commission = (sub.price_snapshot * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        net = (sub.price_snapshot - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         db.add(
-            OrderEvent(
-                order_id=order.id,
-                status=OrderStatus.PAYMENT_CONFIRMED,
-                actor_role="payment_gateway",
-                note=f"UPI payment verified (ref: {payment.provider_reference})",
+            KitchenLedgerEntry(
+                kitchen_id=sub.kitchen_id,
+                subscription_id=sub.id,
+                entry_type=LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
+                description=f"Customer meal plan subscription — {sub.plan_title_snapshot}",
+                gross_amount=sub.price_snapshot,
+                commission_amount=commission,
+                adjustment_amount=Decimal("0.00"),
+                net_amount=net,
+                payout_status=PayoutStatus.PENDING,
+            )
+        )
+        notifs.append(
+            await create_notification(
+                db,
+                user_id=sub.customer_id,
+                category=NotificationCategory.SUBSCRIPTION,
+                title=f"Subscription active: {sub.plan_title_snapshot}",
+                body=f"Payment of ₹{payment.amount} verified. Meals begin on {sub.start_date.isoformat()}.",
+                entity_type="subscription",
+                entity_id=str(sub.id),
             )
         )
     else:
         payment.status = PaymentStatus.FAILED
-        order.payment_status = PaymentStatus.FAILED
-        db.add(
-            OrderEvent(
-                order_id=order.id,
-                status=order.status,
-                actor_role="payment_gateway",
-                note=f"UPI payment failed (ref: {payment.provider_reference})",
+        notifs.append(
+            await create_notification(
+                db,
+                user_id=sub.customer_id,
+                category=NotificationCategory.SUBSCRIPTION,
+                title=f"Subscription payment failed: {sub.plan_title_snapshot}",
+                body="Your UPI payment failed. Please try subscribing again.",
+                entity_type="subscription",
+                entity_id=str(sub.id),
             )
         )
 
     await db.commit()
-    return {"status": "processed", "order_status": order.status.value, "payment_status": payment.status.value}
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
+    return {
+        "status": "processed",
+        "subscription_status": sub.status.value,
+        "payment_status": payment.status.value,
+    }

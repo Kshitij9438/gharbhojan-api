@@ -1,10 +1,10 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.orders import OrderStatus, OrderType, PaymentMethod, PaymentStatus
+from app.models.orders import OrderStatus, OrderType, PaymentMethod, PaymentStatus, RefundStatus
 
 
 class ORMBase(BaseModel):
@@ -23,6 +23,7 @@ class OrderCreateRequest(BaseModel):
     order_type: OrderType = OrderType.IMMEDIATE
     scheduled_slot: str | None = Field(default=None, max_length=100)
     items: list[OrderItemInput] = Field(min_length=1)
+    scheduled_date: date | None = None
 
 
 class PaymentSelectRequest(BaseModel):
@@ -41,7 +42,7 @@ class KitchenDelayRequest(BaseModel):
 class UpiWebhookPayload(BaseModel):
     provider_reference: str = Field(min_length=4, max_length=120)
     status: str = Field(pattern="^(succeeded|failed)$")
-
+    amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
 
 class OrderItemOut(ORMBase):
     id: uuid.UUID
@@ -66,6 +67,7 @@ class OrderOut(ORMBase):
     kitchen_name_snapshot: str
     order_type: OrderType
     scheduled_slot: str | None
+    service_date: date
     delivery_address_snapshot: dict
     distance_km: Decimal
     subtotal: Decimal
@@ -88,3 +90,15 @@ class OrderOut(ORMBase):
 class PaymentSelectResponse(BaseModel):
     order: OrderOut
     provider_reference: str | None = None
+
+class RefundOut(ORMBase):
+    id: uuid.UUID
+    order_id: uuid.UUID | None
+    subscription_id: uuid.UUID | None
+    payment_id: uuid.UUID | None
+    amount: Decimal
+    status: RefundStatus
+    reason: str
+    provider_refund_ref: str | None
+    processed_at: datetime | None
+    created_at: datetime

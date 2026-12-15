@@ -24,6 +24,7 @@ from app.schemas.slice4 import (
     PlatformFeeChargeRequest,
     SettlePayoutRequest,
 )
+from app.schemas.patch3 import LedgerAdjustmentRequest 
 
 router = APIRouter(prefix="/ledger", tags=["ledger"])
 
@@ -48,8 +49,10 @@ async def _build_summary(db: AsyncSession, kitchen_id: uuid.UUID) -> KitchenEarn
         (abs(e.net_amount) for e in entries if e.entry_type == LedgerEntryType.KITCHEN_PLATFORM_FEE),
         Decimal("0.00"),
     )
+    # Pending balance includes pending payouts, negative adjustments, AND uncollected platform fees
     pending_balance = sum((e.net_amount for e in entries if e.payout_status == PayoutStatus.PENDING), Decimal("0.00"))
-    settled_total = sum((e.net_amount for e in entries if e.payout_status == PayoutStatus.SETTLED), Decimal("0.00"))
+    # Settled payout total reconciles directly with KitchenPayout records (entries linked to a payout_id)
+    settled_total = sum((e.net_amount for e in entries if e.payout_id is not None), Decimal("0.00"))
 
     return KitchenEarningsSummaryOut(
         kitchen_id=kitchen_id,
@@ -81,7 +84,7 @@ async def charge_kitchen_platform_fee(
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-086 & FR-089: Record kitchen-owner platform subscription fee separately from meal plans."""
+    """FR-086 & FR-089: Posted as PENDING negative entry so it deducts from the next payout settlement."""
     kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == body.kitchen_id))).scalar_one_or_none()
     if not kitchen:
         raise HTTPException(status_code=404, detail="Kitchen not found")
@@ -94,7 +97,7 @@ async def charge_kitchen_platform_fee(
         commission_amount=Decimal("0.00"),
         adjustment_amount=Decimal("0.00"),
         net_amount=-body.amount,
-        payout_status=PayoutStatus.DEDUCTED,
+        payout_status=PayoutStatus.PENDING,
     )
     db.add(entry)
     await db.flush()
@@ -118,7 +121,7 @@ async def settle_kitchen_payout(
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-088: Settle all pending ledger entries into an auditable payout record."""
+    """FR-088: Settle all pending credits, adjustments, and platform-fee deductions into an auditable payout."""
     pending = (
         await db.execute(
             select(KitchenLedgerEntry)
@@ -134,7 +137,10 @@ async def settle_kitchen_payout(
 
     total = sum((e.net_amount for e in pending), Decimal("0.00"))
     if total <= 0:
-        raise HTTPException(status_code=409, detail="Net pending balance must be positive to settle")
+        raise HTTPException(
+            status_code=409,
+            detail=f"Net pending balance (₹{total}) must be positive to settle",
+        )
 
     now = datetime.now(timezone.utc)
     payout = KitchenPayout(
@@ -148,8 +154,12 @@ async def settle_kitchen_payout(
     await db.flush()
 
     for entry in pending:
-        entry.payout_status = PayoutStatus.SETTLED
         entry.payout_id = payout.id
+        entry.payout_status = (
+            PayoutStatus.DEDUCTED
+            if entry.entry_type == LedgerEntryType.KITCHEN_PLATFORM_FEE
+            else PayoutStatus.SETTLED
+        )
 
     record_audit(
         db,
@@ -167,3 +177,42 @@ async def settle_kitchen_payout(
         "amount": str(total),
         "provider_reference": payout.provider_reference,
     }
+
+@router.post("/admin/adjustment", response_model=LedgerEntryOut, status_code=status.HTTP_201_CREATED)
+async def post_ledger_adjustment(
+    body: LedgerAdjustmentRequest,
+    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-087: Post an audited manual credit (+) or debit (-) ledger adjustment."""
+    if body.amount == 0:
+        raise HTTPException(status_code=422, detail="Adjustment amount cannot be zero")
+
+    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == body.kitchen_id))).scalar_one_or_none()
+    if not kitchen:
+        raise HTTPException(status_code=404, detail="Kitchen not found")
+
+    entry = KitchenLedgerEntry(
+        kitchen_id=kitchen.id,
+        entry_type=LedgerEntryType.ADJUSTMENT,
+        description=body.description,
+        gross_amount=Decimal("0.00"),
+        commission_amount=Decimal("0.00"),
+        adjustment_amount=body.amount,
+        net_amount=body.amount,
+        payout_status=PayoutStatus.PENDING,
+    )
+    db.add(entry)
+    await db.flush()
+    record_audit(
+        db,
+        actor=admin,
+        action="kitchen.ledger_adjusted",
+        target_type="kitchen",
+        target_id=str(kitchen.id),
+        reason=body.description,
+        details={"amount": str(body.amount)},
+    )
+    await db.commit()
+    await db.refresh(entry)
+    return entry

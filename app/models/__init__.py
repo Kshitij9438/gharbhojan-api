@@ -51,6 +51,11 @@ from app.models.operations import (
     SupportTicket,
     TicketCategory,
     TicketStatus,
+    SupportTicketNote,
+)
+from app.models.notifications import (
+    Notification, 
+    NotificationCategory,
 )
 __all__ = [
     "AccountStatus",
@@ -102,4 +107,7 @@ __all__ = [
     "SupportTicket",
     "TicketCategory",
     "TicketStatus",
+    "SupportTicketNote",
+    "Notification", 
+    "NotificationCategory",
 ]

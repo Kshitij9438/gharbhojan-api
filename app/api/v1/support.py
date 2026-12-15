@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +33,7 @@ router = APIRouter(prefix="/operations", tags=["operations"])
 async def resolve_undeliverable_order(
     order_id: uuid.UUID,
     body: UndeliverableResolveRequest,
+    request: Request,
     staff: User = Depends(require_roles(UserRole.SUPPORT, UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -50,6 +51,7 @@ async def resolve_undeliverable_order(
         raise HTTPException(status_code=409, detail="Undeliverable order already attributed")
 
     refund_issued = False
+    refund_id: str | None = None
     # FR-070 & BR-014: Full refund of collected UPI payment unless attributed to customer
     if (
         body.fault_attribution != FaultAttribution.CUSTOMER
@@ -61,14 +63,15 @@ async def resolve_undeliverable_order(
                 select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
             )
         ).scalars().first()
-        db.add(
-            Refund(
-                order_id=order.id,
-                payment_id=paid_payment.id if paid_payment else None,
-                amount=order.total_amount,
-                reason=f"Undeliverable ({body.fault_attribution.value} fault): {body.reason}",
-            )
+        refund = Refund(
+            order_id=order.id,
+            payment_id=paid_payment.id if paid_payment else None,
+            amount=order.total_amount,
+            reason=f"Undeliverable ({body.fault_attribution.value} fault): {body.reason}",
         )
+        db.add(refund)
+        await db.flush()
+        refund_id = str(refund.id)
         refund_issued = True
 
     # FR-095 & BR-027: Track customer-fault COD failures and suspend COD on repeat offences
@@ -77,7 +80,7 @@ async def resolve_undeliverable_order(
         cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one()
         customer.cod_failed_count += 1
         if customer.cod_failed_count >= cfg.cod_max_failed_before_suspend:
-            customer.cod_suspended_until = datetime.now(timezone.utc) + timedelta(days=14)
+            customer.cod_suspended_until = datetime.now(timezone.utc) + timedelta(days=cfg.cod_suspension_days)
 
     resolution = UndeliverableResolution(
         order_id=order.id,
@@ -103,13 +106,22 @@ async def resolve_undeliverable_order(
         target_type="order",
         target_id=str(order.id),
         reason=body.reason,
-        details={"fault_attribution": body.fault_attribution.value, "refund_issued": refund_issued},
+        details={
+            "fault_attribution": body.fault_attribution.value,
+            "refund_issued": refund_issued,
+            "refund_id": refund_id,
+        },
     )
     await db.commit()
+
+    if refund_id:
+        await request.app.state.arq.enqueue_job("process_refund", refund_id)
+
     return {
         "order_id": str(order.id),
         "fault_attribution": body.fault_attribution.value,
         "refund_issued": refund_issued,
+        "refund_id": refund_id,
     }
 
 

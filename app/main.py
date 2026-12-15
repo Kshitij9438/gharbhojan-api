@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import engine, get_db
 from app.domain.order_machine import DomainRuleError
-from app.api.v1 import admin, auth, customer, delivery, kitchen, ledger, orders, subscriptions, support, trust, webhooks
+from app.api.v1 import admin, auth, customer, delivery, kitchen, ledger, orders, subscriptions, support, trust, webhooks, notifications
 
 
 
@@ -54,6 +54,7 @@ app.include_router(support.router, prefix="/api/v1")
 app.include_router(subscriptions.router, prefix="/api/v1")
 app.include_router(trust.router, prefix="/api/v1")
 app.include_router(ledger.router, prefix="/api/v1")
+app.include_router(notifications.router, prefix="/api/v1")
 
 
 

@@ -32,10 +32,11 @@ class SubscriptionPaymentOption(StrEnum):
 
 
 class SubscriptionStatus(StrEnum):
+    PENDING_PAYMENT = "pending_payment"
     ACTIVE = "active"
     PAUSED = "paused"
     CANCELLED = "cancelled"
-
+    EXPIRED = "expired"
 
 class FulfilmentStatus(StrEnum):
     SCHEDULED = "scheduled"
@@ -167,6 +168,22 @@ class Review(UUIDTimestampMixin, Base):
     comment: Mapped[str] = mapped_column(Text, nullable=False)
     photo_url: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+class SupportTicketNote(UUIDTimestampMixin, Base):
+    """FR-077 & FR-078: Public conversation thread and internal staff notes."""
+
+    __tablename__ = "support_ticket_notes"
+
+    ticket_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("support_tickets.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    author_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    author_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    is_internal: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+    ticket: Mapped["SupportTicket"] = relationship(back_populates="notes")
 
 class SupportTicket(UUIDTimestampMixin, Base):
     __tablename__ = "support_tickets"
@@ -195,6 +212,12 @@ class SupportTicket(UUIDTimestampMixin, Base):
     )
     resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Add inside SupportTicket in app/models/operations.py:
+    notes: Mapped[list["SupportTicketNote"]] = relationship(
+        back_populates="ticket",
+        cascade="all, delete-orphan",
+        order_by="SupportTicketNote.created_at",
+    )
 
 
 class KitchenPayout(UUIDTimestampMixin, Base):

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date,datetime
 from decimal import Decimal
 from enum import StrEnum
 import uuid
@@ -12,6 +12,10 @@ from sqlalchemy import (
     String,
     Text,
     func,
+    CheckConstraint,
+    Date,
+    Index,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -76,10 +80,22 @@ class PlatformConfig(UUIDTimestampMixin, Base):
     delivery_offer_seconds: Mapped[int] = mapped_column(Integer, default=60, server_default="60", nullable=False)
     kitchen_incident_warn_limit: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     kitchen_incident_suspend_limit: Mapped[int] = mapped_column(Integer, default=3, server_default="3", nullable=False)
+    delivery_base_payout: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), default=Decimal("35.00"), server_default="35.00", nullable=False
+    )
+    delivery_per_km_payout: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), default=Decimal("8.00"), server_default="8.00", nullable=False
+    )
+    cod_suspension_days: Mapped[int] = mapped_column(
+        Integer, default=14, server_default="14", nullable=False
+    )
 
 
 class Order(UUIDTimestampMixin, Base):
     __tablename__ = "orders"
+    __table_args__ = (
+        Index("ix_orders_kitchen_service_date", "kitchen_id", "service_date"),
+    )
 
     order_code: Mapped[str] = mapped_column(String(24), unique=True, nullable=False, index=True)
     customer_id: Mapped[uuid.UUID] = mapped_column(
@@ -91,6 +107,11 @@ class Order(UUIDTimestampMixin, Base):
 
     order_type: Mapped[OrderType] = mapped_column(enum_col(OrderType), nullable=False)
     scheduled_slot: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    service_date: Mapped[date] = mapped_column(
+        Date,
+        server_default=text("(now() AT TIME ZONE 'Asia/Kolkata')::date"),
+        nullable=False,
+    )
 
     # Immutable snapshots at checkout (FR-020, FR-032, Section 5.2)
     delivery_address_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
@@ -165,9 +186,21 @@ class OrderEvent(Base):
 
 class Payment(UUIDTimestampMixin, Base):
     __tablename__ = "payments"
+    __table_args__ = (
+        CheckConstraint(
+            "(order_id IS NOT NULL) <> (subscription_id IS NOT NULL)",
+            name="ck_payment_exactly_one_target",
+        ),
+    )
 
-    order_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("orders.id", ondelete="RESTRICT"), nullable=False, index=True
+    order_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orders.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    subscription_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("customer_subscriptions.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
     )
     method: Mapped[PaymentMethod] = mapped_column(enum_col(PaymentMethod), nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
@@ -178,9 +211,21 @@ class Payment(UUIDTimestampMixin, Base):
 
 class Refund(UUIDTimestampMixin, Base):
     __tablename__ = "refunds"
+    __table_args__ = (
+        CheckConstraint(
+            "(order_id IS NOT NULL) <> (subscription_id IS NOT NULL)",
+            name="ck_refund_exactly_one_target",
+        ),
+    )
 
-    order_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("orders.id", ondelete="RESTRICT"), nullable=False, index=True
+    order_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orders.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    subscription_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("customer_subscriptions.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
     )
     payment_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("payments.id", ondelete="SET NULL"), nullable=True
@@ -191,3 +236,5 @@ class Refund(UUIDTimestampMixin, Base):
     )
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     provider_refund_ref: Mapped[str | None] = mapped_column(String(120), unique=True, nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failure_detail: Mapped[str | None] = mapped_column(Text, nullable=True)

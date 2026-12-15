@@ -4,7 +4,7 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models import DocumentType, FoodCategory, KitchenApplicationStatus, UserRole
+from app.models import AccountStatus, DocumentType, FoodCategory, KitchenApplicationStatus, UserRole
 
 
 class ORMBase(BaseModel):
@@ -28,9 +28,12 @@ class LoginRequest(BaseModel):
 class UserOut(ORMBase):
     id: uuid.UUID
     role: UserRole
+    status: AccountStatus = AccountStatus.ACTIVE
     full_name: str
     phone: str
     email: str | None
+    notifications_enabled: bool = True
+    subscription_reminders: bool = True
 
 
 class TokenResponse(BaseModel):
@@ -170,6 +173,8 @@ class KitchenPublicOut(ORMBase):
     review_count: int
     distance_km: Decimal | None = None
     estimated_delivery_fee: Decimal | None = None
+    estimated_prep_mins: int | None = None
+    has_visibility_penalty: bool = False
 
 
 class ApplicationOut(ORMBase):

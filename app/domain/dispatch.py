@@ -5,7 +5,7 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.customer import haversine_km
+from app.domain.geo import haversine_km
 from app.models import (
     AccountStatus,
     DeliveryAssignment,
@@ -38,7 +38,7 @@ async def record_kitchen_incident(
     ).scalar_one()
     total_incidents = prior_count + 1
 
-    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == kitchen_id))).scalar_one()
+    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == kitchen_id).with_for_update())).scalar_one()
 
     if total_incidents <= cfg.kitchen_incident_warn_limit:
         action = KitchenPenaltyAction.WARNING
@@ -69,10 +69,24 @@ async def dispatch_next_delivery_offer(
     order: Order,
     cfg: PlatformConfig,
     arq_pool=None,
+    log_escalation: bool = True,
 ) -> DeliveryOffer | None:
     """FR-058 & FR-060: Offer assignment to nearest eligible online partner, excluding prior attempts."""
     if order.status != OrderStatus.READY_FOR_PICKUP:
         return None
+
+    now = datetime.now(timezone.utc)
+    existing_pending = (
+        await db.execute(
+            select(DeliveryOffer).where(
+                DeliveryOffer.order_id == order.id,
+                DeliveryOffer.status == DeliveryOfferStatus.PENDING,
+                DeliveryOffer.expires_at > now,
+            )
+        )
+    ).scalars().first()
+    if existing_pending:
+        return existing_pending
 
     kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
 
@@ -82,15 +96,16 @@ async def dispatch_next_delivery_offer(
     tried_partner_ids = {o.partner_id for o in prior_offers}
     attempt_num = len(prior_offers) + 1
 
-    # Exclude partners currently on an active delivery
-    busy_partner_ids = (
-        await db.execute(
-            select(DeliveryAssignment.partner_id).where(
-                DeliveryAssignment.delivered_at.is_(None),
-                DeliveryAssignment.failed_at.is_(None),
+    busy_partner_ids = set(
+        (
+            await db.execute(
+                select(DeliveryAssignment.partner_id).where(
+                    DeliveryAssignment.delivered_at.is_(None),
+                    DeliveryAssignment.failed_at.is_(None),
+                )
             )
-        )
-    ).scalars().all()
+        ).scalars().all()
+    )
 
     candidates = (
         await db.execute(
@@ -105,7 +120,7 @@ async def dispatch_next_delivery_offer(
 
     eligible: list[tuple[float, DeliveryPartnerProfile]] = []
     for profile, _user in candidates:
-        if profile.user_id in tried_partner_ids or profile.user_id in set(busy_partner_ids):
+        if profile.user_id in tried_partner_ids or profile.user_id in busy_partner_ids:
             continue
         dist = haversine_km(
             float(profile.current_lat),
@@ -116,14 +131,15 @@ async def dispatch_next_delivery_offer(
         eligible.append((dist, profile))
 
     if not eligible:
-        db.add(
-            OrderEvent(
-                order_id=order.id,
-                status=OrderStatus.READY_FOR_PICKUP,
-                actor_role="system",
-                note="No eligible online delivery partner available — escalated for admin intervention",
+        if log_escalation:
+            db.add(
+                OrderEvent(
+                    order_id=order.id,
+                    status=OrderStatus.READY_FOR_PICKUP,
+                    actor_role="system",
+                    note="No eligible online delivery partner available — queued for retry / admin intervention",
+                )
             )
-        )
         return None
 
     eligible.sort(key=lambda pair: pair[0])
@@ -132,7 +148,6 @@ async def dispatch_next_delivery_offer(
     payout = (Decimal("35.00") + (order.distance_km * Decimal("8.00"))).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
-    now = datetime.now(timezone.utc)
 
     offer = DeliveryOffer(
         order_id=order.id,
@@ -163,3 +178,47 @@ async def dispatch_next_delivery_offer(
         )
 
     return offer
+
+
+async def dispatch_waiting_orders(
+    db: AsyncSession,
+    *,
+    cfg: PlatformConfig,
+    arq_pool=None,
+    limit: int = 20,
+) -> int:
+    """Retry dispatch for READY_FOR_PICKUP orders that currently have no active pending offer."""
+    now = datetime.now(timezone.utc)
+    orders_with_pending_offer = select(DeliveryOffer.order_id).where(
+        DeliveryOffer.status == DeliveryOfferStatus.PENDING,
+        DeliveryOffer.expires_at > now,
+    )
+    waiting_ids = (
+        await db.execute(
+            select(Order.id)
+            .where(
+                Order.status == OrderStatus.READY_FOR_PICKUP,
+                Order.id.notin_(orders_with_pending_offer),
+            )
+            .order_by(Order.updated_at.asc())
+            .limit(limit)
+        )
+    ).scalars().all()
+
+    dispatched = 0
+    for oid in waiting_ids:
+        order = (
+            await db.execute(select(Order).where(Order.id == oid).with_for_update(skip_locked=True))
+        ).scalar_one_or_none()
+        if not order or order.status != OrderStatus.READY_FOR_PICKUP:
+            continue
+        offer = await dispatch_next_delivery_offer(
+            db,
+            order=order,
+            cfg=cfg,
+            arq_pool=arq_pool,
+            log_escalation=False,
+        )
+        if offer is not None:
+            dispatched += 1
+    return dispatched

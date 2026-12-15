@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -6,10 +7,10 @@ class Settings(BaseSettings):
 
     database_url: str
     redis_url: str
-    jwt_secret: str
+    jwt_secret: str = Field(min_length=32)
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60 * 24
-    upi_webhook_secret: str = "dev-upi-webhook-secret"
+    upi_webhook_secret: str = Field(min_length=16)
 
 
 settings = Settings()

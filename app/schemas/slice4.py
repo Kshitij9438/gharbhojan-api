@@ -14,7 +14,7 @@ from app.models.operations import (
     TicketCategory,
     TicketStatus,
 )
-
+VALID_WEEKDAYS = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
 
 class ORMBase(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -40,6 +40,13 @@ class SubscriptionPlanCreate(BaseModel):
             raise ValueError("Daily plans must have duration_days = 1")
         if self.plan_type == SubscriptionPlanType.MONTHLY and not (20 <= self.duration_days <= 31):
             raise ValueError("Monthly plans must have duration_days between 20 and 31")
+        if not self.eligible_days:
+            raise ValueError("eligible_days must contain at least one weekday")
+        invalid_days = [d for d in self.eligible_days if d not in VALID_WEEKDAYS]
+        if invalid_days:
+            raise ValueError(f"Invalid eligible_days: {invalid_days}. Use Mon..Sun")
+        self.eligible_days = list(dict.fromkeys(self.eligible_days))
+        self.slots = list(dict.fromkeys(self.slots))
         return self
 
 
@@ -88,6 +95,8 @@ class CustomerSubscriptionOut(ORMBase):
     remaining_meals: int
     served_meals: int
     skipped_meals: int
+    payment_reference: str | None = None
+    refund_initiated: bool = False
     fulfilments: list[FulfilmentOut]
 
 

@@ -1,37 +1,204 @@
 from datetime import datetime, timezone
+from decimal import Decimal
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.audit import record_audit
 from app.core.database import get_db
-from app.core.security import require_roles
+from app.core.security import hash_password, require_roles
+from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
+    AccountStatus,
+    AuditLog,
+    DeliveryPartnerProfile,
+    DocumentType,
+    DocumentVerificationStatus,
     Kitchen,
     KitchenApplication,
     KitchenApplicationStatus,
+    KitchenLedgerEntry,
     Locality,
+    NotificationCategory,
+    Order,
+    PayoutStatus,
+    PlatformConfig,
+    Refund,
+    RefundStatus,
+    SupportTicket,
+    TicketStatus,
     User,
     UserRole,
-    AuditLog,
+    VerificationDocument,
+)
+from app.schemas.bridges import AdminKitchenApplicationItemOut, AuditLogOut, VerificationDocOut
+from app.schemas.patch3 import (
+    AdminDashboardOut,
+    AdminUserCreateRequest,
+    DocumentReviewRequest,
+    LocalityUpdate,
+    PlatformConfigOut,
+    PlatformConfigUpdate,
+    UserStatusUpdateRequest,
 )
 from app.schemas.slice1 import (
     ApplicationDecisionRequest,
     ApplicationOut,
     LocalityCreate,
     LocalityOut,
+    UserOut,
 )
-from fastapi import Query 
-
-from sqlalchemy.orm import selectinload 
-
-from app.schemas.bridges import AdminKitchenApplicationItemOut, AuditLogOut, VerificationDocOut 
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
+REQUIRED_DOCS = {
+    DocumentType.IDENTITY_PROOF,
+    DocumentType.ADDRESS_PROOF,
+    DocumentType.FSSAI_LICENCE,
+    DocumentType.KITCHEN_PHOTO,
+}
 
+ALLOWED_ADMIN_DECISIONS: dict[KitchenApplicationStatus, set[KitchenApplicationStatus]] = {
+    KitchenApplicationStatus.SUBMITTED: {
+        KitchenApplicationStatus.UNDER_REVIEW,
+        KitchenApplicationStatus.CORRECTION_REQUIRED,
+        KitchenApplicationStatus.APPROVED,
+        KitchenApplicationStatus.REJECTED,
+    },
+    KitchenApplicationStatus.UNDER_REVIEW: {
+        KitchenApplicationStatus.CORRECTION_REQUIRED,
+        KitchenApplicationStatus.APPROVED,
+        KitchenApplicationStatus.REJECTED,
+    },
+}
+
+
+async def _get_or_create_config(db: AsyncSession) -> PlatformConfig:
+    cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
+    if cfg:
+        return cfg
+    cfg = PlatformConfig(key="default")
+    db.add(cfg)
+    await db.flush()
+    return cfg
+
+
+# --- Operational Dashboard (FR-079) ---
+@router.get("/dashboard", response_model=AdminDashboardOut)
+async def get_dashboard(
+    _: User = Depends(require_roles(UserRole.ADMIN, UserRole.SUPPORT)),
+    db: AsyncSession = Depends(get_db),
+):
+    order_counts = (
+        await db.execute(select(Order.status, func.count(Order.id)).group_by(Order.status))
+    ).all()
+    pending_apps = (
+        await db.execute(
+            select(func.count(KitchenApplication.id)).where(
+                KitchenApplication.status.in_(
+                    [KitchenApplicationStatus.SUBMITTED, KitchenApplicationStatus.UNDER_REVIEW]
+                )
+            )
+        )
+    ).scalar_one()
+    active_kitchens = (
+        await db.execute(
+            select(func.count(Kitchen.id)).where(
+                Kitchen.application_status == KitchenApplicationStatus.APPROVED,
+                Kitchen.is_active.is_(True),
+            )
+        )
+    ).scalar_one()
+    online_partners = (
+        await db.execute(
+            select(func.count(DeliveryPartnerProfile.id)).where(DeliveryPartnerProfile.is_online.is_(True))
+        )
+    ).scalar_one()
+    open_tickets = (
+        await db.execute(
+            select(func.count(SupportTicket.id)).where(
+                SupportTicket.status.in_([TicketStatus.OPEN, TicketStatus.IN_REVIEW])
+            )
+        )
+    ).scalar_one()
+    pending_refunds = (
+        await db.execute(
+            select(func.count(Refund.id)).where(Refund.status == RefundStatus.INITIATED)
+        )
+    ).scalar_one()
+    pending_payable = (
+        await db.execute(
+            select(func.coalesce(func.sum(KitchenLedgerEntry.net_amount), 0)).where(
+                KitchenLedgerEntry.payout_status == PayoutStatus.PENDING
+            )
+        )
+    ).scalar_one()
+
+    return AdminDashboardOut(
+        orders_by_status={status_val.value: int(cnt) for status_val, cnt in order_counts},
+        pending_kitchen_applications=int(pending_apps),
+        active_kitchens=int(active_kitchens),
+        online_delivery_partners=int(online_partners),
+        open_support_tickets=int(open_tickets),
+        pending_refunds=int(pending_refunds),
+        pending_ledger_payable=Decimal(str(pending_payable)),
+    )
+
+
+# --- Platform Configuration (NFR-016, FR-081, FR-095) ---
+@router.get("/config", response_model=PlatformConfigOut)
+async def get_platform_config(
+    _: User = Depends(require_roles(UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    cfg = await _get_or_create_config(db)
+    await db.commit()
+    return cfg
+
+
+@router.patch("/config", response_model=PlatformConfigOut)
+async def update_platform_config(
+    body: PlatformConfigUpdate,
+    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    cfg = await _get_or_create_config(db)
+    updates = body.model_dump(exclude={"reason"}, exclude_none=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No configuration fields provided to update")
+
+    new_warn = updates.get("kitchen_incident_warn_limit", cfg.kitchen_incident_warn_limit)
+    new_suspend = updates.get("kitchen_incident_suspend_limit", cfg.kitchen_incident_suspend_limit)
+    if new_suspend <= new_warn:
+        raise HTTPException(
+            status_code=422,
+            detail="kitchen_incident_suspend_limit must be greater than kitchen_incident_warn_limit",
+        )
+
+    changes: dict[str, dict[str, str]] = {}
+    for field, value in updates.items():
+        old_val = getattr(cfg, field)
+        setattr(cfg, field, value)
+        changes[field] = {"old": str(old_val), "new": str(value)}
+
+    record_audit(
+        db,
+        actor=admin,
+        action="platform_config.updated",
+        target_type="platform_config",
+        target_id=cfg.key,
+        reason=body.reason,
+        details=changes,
+    )
+    await db.commit()
+    await db.refresh(cfg)
+    return cfg
+
+
+# --- Localities (FR-080) ---
 @router.post("/localities", response_model=LocalityOut, status_code=status.HTTP_201_CREATED)
 async def create_locality(
     body: LocalityCreate,
@@ -54,37 +221,273 @@ async def create_locality(
     return locality
 
 
-@router.get("/localities", response_model=list[LocalityOut])
-async def list_localities(
-    _: User = Depends(require_roles(UserRole.ADMIN, UserRole.KITCHEN, UserRole.CUSTOMER)),
+@router.patch("/localities/{locality_id}", response_model=LocalityOut)
+async def update_locality(
+    locality_id: uuid.UUID,
+    body: LocalityUpdate,
+    admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    rows = (await db.execute(select(Locality).where(Locality.is_active.is_(True)))).scalars().all()
+    locality = (await db.execute(select(Locality).where(Locality.id == locality_id))).scalar_one_or_none()
+    if not locality:
+        raise HTTPException(status_code=404, detail="Locality not found")
+
+    updates = body.model_dump(exclude={"reason"}, exclude_none=True)
+    for field, value in updates.items():
+        setattr(locality, field, value)
+
+    record_audit(
+        db,
+        actor=admin,
+        action="locality.updated",
+        target_type="locality",
+        target_id=str(locality.id),
+        reason=body.reason,
+        details={k: str(v) for k, v in updates.items()},
+    )
+    await db.commit()
+    await db.refresh(locality)
+    return locality
+
+
+@router.get("/localities", response_model=list[LocalityOut])
+async def list_localities(
+    include_inactive: bool = False,
+    user: User = Depends(require_roles(UserRole.ADMIN, UserRole.KITCHEN, UserRole.CUSTOMER)),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(Locality)
+    if not (include_inactive and user.role == UserRole.ADMIN):
+        stmt = stmt.where(Locality.is_active.is_(True))
+    rows = (await db.execute(stmt)).scalars().all()
     return list(rows)
+
+
+# --- User Provisioning & Account Moderation (FR-003, FR-083) ---
+@router.post("/users", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+async def provision_user(
+    body: AdminUserCreateRequest,
+    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-003: Provision delivery partner, support, or admin accounts."""
+    if body.role not in (UserRole.DELIVERY, UserRole.SUPPORT, UserRole.ADMIN):
+        raise HTTPException(
+            status_code=400,
+            detail="Admin provisioning is for delivery, support, or admin accounts",
+        )
+    if body.role == UserRole.DELIVERY and (not body.vehicle_type or not body.vehicle_number):
+        raise HTTPException(
+            status_code=422,
+            detail="vehicle_type and vehicle_number are required for delivery partner accounts",
+        )
+
+    existing = (await db.execute(select(User).where(User.phone == body.phone))).scalar_one_or_none()
+    if existing:
+        raise HTTPException(status_code=409, detail="Phone number already registered")
+
+    new_user = User(
+        role=body.role,
+        full_name=body.full_name,
+        phone=body.phone,
+        email=body.email,
+        password_hash=hash_password(body.password),
+    )
+    db.add(new_user)
+    await db.flush()
+
+    if body.role == UserRole.DELIVERY:
+        db.add(
+            DeliveryPartnerProfile(
+                user_id=new_user.id,
+                vehicle_type=body.vehicle_type,
+                vehicle_number=body.vehicle_number,
+                is_online=False,
+                current_lat=body.current_lat or Decimal("12.978400"),
+                current_lng=body.current_lng or Decimal("77.640800"),
+            )
+        )
+
+    record_audit(
+        db,
+        actor=admin,
+        action="user.provisioned",
+        target_type="user",
+        target_id=str(new_user.id),
+        details={"role": new_user.role.value, "phone": new_user.phone},
+    )
+    await db.commit()
+    await db.refresh(new_user)
+    return new_user
+
+
+@router.get("/users", response_model=list[UserOut])
+async def list_users(
+    role: UserRole | None = None,
+    status_filter: AccountStatus | None = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=200),
+    _: User = Depends(require_roles(UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(User).order_by(User.created_at.desc()).limit(limit)
+    if role:
+        stmt = stmt.where(User.role == role)
+    if status_filter:
+        stmt = stmt.where(User.status == status_filter)
+    rows = (await db.execute(stmt)).scalars().all()
+    return list(rows)
+
+
+@router.patch("/users/{user_id}/status", response_model=UserOut)
+async def update_user_status(
+    user_id: uuid.UUID,
+    body: UserStatusUpdateRequest,
+    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-083: Suspend, deactivate, or reactivate user accounts."""
+    if user_id == admin.id and body.status != AccountStatus.ACTIVE:
+        raise HTTPException(status_code=400, detail="Admin cannot suspend or deactivate their own account")
+
+    target = (await db.execute(select(User).where(User.id == user_id).with_for_update())).scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    old_status = target.status
+    target.status = body.status
+
+    if target.role == UserRole.DELIVERY and body.status != AccountStatus.ACTIVE:
+        profile = (
+            await db.execute(select(DeliveryPartnerProfile).where(DeliveryPartnerProfile.user_id == target.id))
+        ).scalar_one_or_none()
+        if profile:
+            profile.is_online = False
+
+    record_audit(
+        db,
+        actor=admin,
+        action=f"user.status_{body.status.value}",
+        target_type="user",
+        target_id=str(target.id),
+        reason=body.reason,
+        details={"old_status": old_status.value, "new_status": body.status.value},
+    )
+    await db.commit()
+    await db.refresh(target)
+    return target
+
+
+# --- Kitchen Onboarding & Document Verification (FR-012) ---
+@router.get("/kitchen-applications/{application_id}/documents", response_model=list[VerificationDocOut])
+async def view_application_documents(
+    application_id: uuid.UUID,
+    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-012: Audited access to restricted verification documents."""
+    app_rec = (
+        await db.execute(
+            select(KitchenApplication)
+            .where(KitchenApplication.id == application_id)
+            .options(selectinload(KitchenApplication.documents))
+        )
+    ).scalar_one_or_none()
+    if not app_rec:
+        raise HTTPException(status_code=404, detail="Application not found")
+
+    record_audit(
+        db,
+        actor=admin,
+        action="verification_documents.viewed",
+        target_type="kitchen_application",
+        target_id=str(app_rec.id),
+        details={"doc_count": len(app_rec.documents)},
+    )
+    await db.commit()
+    return [VerificationDocOut.model_validate(d) for d in app_rec.documents]
+
+
+@router.post("/documents/{document_id}/review", response_model=VerificationDocOut)
+async def review_verification_document(
+    document_id: uuid.UUID,
+    body: DocumentReviewRequest,
+    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-012: Verify or reject an individual onboarding document."""
+    if body.status not in (DocumentVerificationStatus.VERIFIED, DocumentVerificationStatus.REJECTED):
+        raise HTTPException(status_code=400, detail="Document review status must be 'verified' or 'rejected'")
+
+    doc = (
+        await db.execute(select(VerificationDocument).where(VerificationDocument.id == document_id).with_for_update())
+    ).scalar_one_or_none()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Verification document not found")
+
+    doc.verification_status = body.status
+    doc.reviewed_by = admin.id
+    doc.reviewed_at = datetime.now(timezone.utc)
+
+    record_audit(
+        db,
+        actor=admin,
+        action=f"verification_document.{body.status.value}",
+        target_type="verification_document",
+        target_id=str(doc.id),
+        reason=body.reason,
+        details={"application_id": str(doc.application_id), "doc_type": doc.doc_type.value},
+    )
+    await db.commit()
+    await db.refresh(doc)
+    return doc
 
 
 @router.post("/kitchen-applications/{application_id}/decision", response_model=ApplicationOut)
 async def decide_kitchen_application(
     application_id: uuid.UUID,
     body: ApplicationDecisionRequest,
+    request: Request,
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    if body.status not in (
-        KitchenApplicationStatus.UNDER_REVIEW,
-        KitchenApplicationStatus.CORRECTION_REQUIRED,
-        KitchenApplicationStatus.APPROVED,
-        KitchenApplicationStatus.REJECTED,
-    ):
-        raise HTTPException(status_code=400, detail="Invalid review decision status")
-
     app_record = (
-        await db.execute(select(KitchenApplication).where(KitchenApplication.id == application_id))
+        await db.execute(
+            select(KitchenApplication)
+            .where(KitchenApplication.id == application_id)
+            .with_for_update()
+        )
     ).scalar_one_or_none()
     if not app_record:
         raise HTTPException(status_code=404, detail="Application not found")
 
-    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == app_record.kitchen_id))).scalar_one()
+    allowed = ALLOWED_ADMIN_DECISIONS.get(app_record.status, set())
+    if body.status not in allowed:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot transition application from '{app_record.status.value}' to '{body.status.value}'",
+        )
+
+    if body.status == KitchenApplicationStatus.APPROVED:
+        docs = (
+            await db.execute(
+                select(VerificationDocument).where(
+                    VerificationDocument.application_id == app_record.id
+                )
+            )
+        ).scalars().all()
+        valid_doc_types = {
+            d.doc_type for d in docs if d.verification_status != DocumentVerificationStatus.REJECTED
+        }
+        missing = REQUIRED_DOCS - valid_doc_types
+        if missing:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Cannot approve application with missing or rejected documents: {sorted(d.value for d in missing)}",
+            )
+
+    kitchen = (
+        await db.execute(select(Kitchen).where(Kitchen.id == app_record.kitchen_id).with_for_update())
+    ).scalar_one()
 
     app_record.status = body.status
     app_record.review_note = body.reason
@@ -105,7 +508,17 @@ async def decide_kitchen_application(
         reason=body.reason,
         details={"kitchen_id": str(kitchen.id)},
     )
+    notif = await create_notification(
+        db,
+        user_id=kitchen.owner_id,
+        category=NotificationCategory.KITCHEN,
+        title=f"Kitchen application {body.status.value.replace('_', ' ')}",
+        body=body.reason,
+        entity_type="kitchen_application",
+        entity_id=str(app_record.id),
+    )
     await db.commit()
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
     await db.refresh(app_record)
     return app_record
 
@@ -114,13 +527,21 @@ async def decide_kitchen_application(
 async def suspend_or_reinstate_kitchen(
     kitchen_id: uuid.UUID,
     is_active: bool,
-    reason: str,
+    reason: str = Query(..., min_length=3, max_length=500),
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == kitchen_id))).scalar_one_or_none()
+    kitchen = (
+        await db.execute(select(Kitchen).where(Kitchen.id == kitchen_id).with_for_update())
+    ).scalar_one_or_none()
     if not kitchen:
         raise HTTPException(status_code=404, detail="Kitchen not found")
+
+    if is_active and kitchen.application_status != KitchenApplicationStatus.APPROVED:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot activate kitchen with application status '{kitchen.application_status.value}'",
+        )
 
     kitchen.is_active = is_active
     if not is_active:
@@ -136,6 +557,7 @@ async def suspend_or_reinstate_kitchen(
     )
     await db.commit()
     return {"kitchen_id": str(kitchen.id), "is_active": kitchen.is_active}
+
 
 @router.get("/kitchen-applications", response_model=list[AdminKitchenApplicationItemOut])
 async def list_kitchen_applications(

@@ -24,7 +24,6 @@ class DeliveryOfferOut(ORMBase):
     kitchen_name: str
     kitchen_area: str
     delivery_area: str
-    delivery_address: str
     distance_to_kitchen_km: Decimal
     payout_amount: Decimal
     cod_amount_to_collect: Decimal

@@ -5,38 +5,51 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
 from app.core.security import require_roles
-from app.domain.dispatch import dispatch_next_delivery_offer
+from app.domain.dispatch import dispatch_next_delivery_offer, dispatch_waiting_orders
+from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
     DeliveryAssignment,
     DeliveryOffer,
     DeliveryOfferStatus,
     DeliveryPartnerProfile,
     Kitchen,
-    KitchenLedgerEntry, 
-    LedgerEntryType, 
-    PayoutStatus,
+    KitchenLedgerEntry,
+    LedgerEntryType,
+    NotificationCategory,
     Order,
     OrderEvent,
     OrderStatus,
     PaymentMethod,
     PaymentStatus,
+    PayoutStatus,
     PlatformConfig,
     User,
     UserRole,
 )
-from app.schemas.slice3 import DeliveryFailureReport, DeliveryOfferOut, PartnerAvailabilityUpdate
-from sqlalchemy.orm import selectinload
 from app.schemas.bridges import ActiveDeliveryOut, DeliveryPartnerMeOut
+from app.schemas.slice3 import DeliveryFailureReport, DeliveryOfferOut, PartnerAvailabilityUpdate
 
 router = APIRouter(prefix="/delivery", tags=["delivery"])
+
+
+async def _get_config(db: AsyncSession) -> PlatformConfig:
+    cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
+    if cfg:
+        return cfg
+    cfg = PlatformConfig(key="default")
+    db.add(cfg)
+    await db.flush()
+    return cfg
 
 
 @router.patch("/availability")
 async def set_availability(
     body: PartnerAvailabilityUpdate,
+    request: Request,
     partner: User = Depends(require_roles(UserRole.DELIVERY)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -51,8 +64,15 @@ async def set_availability(
         profile.current_lat = body.current_lat
     if body.current_lng is not None:
         profile.current_lng = body.current_lng
+    await db.flush()
+
+    dispatched = 0
+    if profile.is_online:
+        cfg = await _get_config(db)
+        dispatched = await dispatch_waiting_orders(db, cfg=cfg, arq_pool=request.app.state.arq)
+
     await db.commit()
-    return {"is_online": profile.is_online}
+    return {"is_online": profile.is_online, "dispatched_orders": dispatched}
 
 
 @router.get("/offers", response_model=list[DeliveryOfferOut])
@@ -60,6 +80,7 @@ async def list_pending_offers(
     partner: User = Depends(require_roles(UserRole.DELIVERY)),
     db: AsyncSession = Depends(get_db),
 ):
+    now = datetime.now(timezone.utc)
     rows = (
         await db.execute(
             select(DeliveryOffer, Order, Kitchen)
@@ -68,13 +89,14 @@ async def list_pending_offers(
             .where(
                 DeliveryOffer.partner_id == partner.id,
                 DeliveryOffer.status == DeliveryOfferStatus.PENDING,
+                DeliveryOffer.expires_at > now,
             )
         )
     ).all()
 
     out: list[DeliveryOfferOut] = []
     for offer, order, kitchen in rows:
-        # FR-061 & INT-004: Expose only required pickup/drop/COD fields
+        # FR-061 & INT-004: Expose only locality/area & COD amount before offer acceptance
         cod_due = order.total_amount if order.payment_method == PaymentMethod.COD else Decimal("0.00")
         out.append(
             DeliveryOfferOut(
@@ -84,7 +106,6 @@ async def list_pending_offers(
                 kitchen_name=kitchen.name,
                 kitchen_area=kitchen.area,
                 delivery_area=order.delivery_address_snapshot.get("area", ""),
-                delivery_address=order.delivery_address_snapshot.get("line1", ""),
                 distance_to_kitchen_km=offer.distance_to_kitchen_km,
                 payout_amount=offer.payout_amount,
                 cod_amount_to_collect=cod_due,
@@ -98,6 +119,7 @@ async def list_pending_offers(
 @router.post("/offers/{offer_id}/accept")
 async def accept_offer(
     offer_id: uuid.UUID,
+    request: Request,
     partner: User = Depends(require_roles(UserRole.DELIVERY)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -116,7 +138,6 @@ async def accept_offer(
         await db.commit()
         raise HTTPException(status_code=409, detail="Offer has expired")
 
-    # Prevent partner from taking concurrent active deliveries
     active = (
         await db.execute(
             select(DeliveryAssignment).where(
@@ -152,7 +173,17 @@ async def accept_offer(
             note=f"Delivery partner {partner.full_name} accepted assignment",
         )
     )
+    notif = await create_notification(
+        db,
+        user_id=order.customer_id,
+        category=NotificationCategory.DELIVERY,
+        title=f"Partner assigned for {order.order_code}",
+        body=f"{partner.full_name} is heading to the kitchen to pick up your meal.",
+        entity_type="order",
+        entity_id=str(order.id),
+    )
     await db.commit()
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
     return {"assignment_id": str(assignment.id), "order_id": str(order.id), "status": order.status.value}
 
 
@@ -177,9 +208,8 @@ async def reject_offer(
     offer.responded_at = datetime.now(timezone.utc)
 
     order = (await db.execute(select(Order).where(Order.id == offer.order_id).with_for_update())).scalar_one()
-    cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one()
+    cfg = await _get_config(db)
 
-    # FR-060: Immediately retry with next eligible partner
     await dispatch_next_delivery_offer(db, order=order, cfg=cfg, arq_pool=request.app.state.arq)
     await db.commit()
     return {"status": "rejected_and_requeued"}
@@ -188,6 +218,7 @@ async def reject_offer(
 @router.post("/orders/{order_id}/pickup")
 async def mark_picked_up(
     order_id: uuid.UUID,
+    request: Request,
     partner: User = Depends(require_roles(UserRole.DELIVERY)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -217,13 +248,24 @@ async def mark_picked_up(
             note=f"Picked up from kitchen by {partner.full_name}",
         )
     )
+    notif = await create_notification(
+        db,
+        user_id=order.customer_id,
+        category=NotificationCategory.DELIVERY,
+        title=f"Order {order.order_code} picked up",
+        body=f"{partner.full_name} has picked up your meal and is on the way.",
+        entity_type="order",
+        entity_id=str(order.id),
+    )
     await db.commit()
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
     return {"order_id": str(order.id), "status": order.status.value}
 
 
 @router.post("/orders/{order_id}/complete")
 async def mark_delivered(
     order_id: uuid.UUID,
+    request: Request,
     partner: User = Depends(require_roles(UserRole.DELIVERY)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -279,7 +321,23 @@ async def mark_delivered(
             payout_status=PayoutStatus.PENDING,
         )
     )
+    notif = await create_notification(
+        db,
+        user_id=order.customer_id,
+        category=NotificationCategory.DELIVERY,
+        title=f"Order {order.order_code} delivered",
+        body="Your meal has been delivered. Enjoy your meal!",
+        entity_type="order",
+        entity_id=str(order.id),
+    )
+    await db.flush()
+
+    if profile.is_online:
+        cfg = await _get_config(db)
+        await dispatch_waiting_orders(db, cfg=cfg, arq_pool=request.app.state.arq)
+
     await db.commit()
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
     return {"order_id": str(order.id), "status": order.status.value}
 
 
@@ -287,6 +345,7 @@ async def mark_delivered(
 async def report_undeliverable(
     order_id: uuid.UUID,
     body: DeliveryFailureReport,
+    request: Request,
     partner: User = Depends(require_roles(UserRole.DELIVERY)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -320,8 +379,28 @@ async def report_undeliverable(
             note=f"Delivery reported undeliverable: {body.reason} (awaiting support/admin fault attribution)",
         )
     )
+    notif = await create_notification(
+        db,
+        user_id=order.customer_id,
+        category=NotificationCategory.DELIVERY,
+        title=f"Delivery issue on {order.order_code}",
+        body=f"Order marked undeliverable: {body.reason}. Support will review and update you.",
+        entity_type="order",
+        entity_id=str(order.id),
+    )
+    await db.flush()
+
+    profile = (
+        await db.execute(select(DeliveryPartnerProfile).where(DeliveryPartnerProfile.user_id == partner.id))
+    ).scalar_one_or_none()
+    if profile and profile.is_online:
+        cfg = await _get_config(db)
+        await dispatch_waiting_orders(db, cfg=cfg, arq_pool=request.app.state.arq)
+
     await db.commit()
+    await enqueue_push_deliveries(request.app.state.arq, [notif])
     return {"order_id": str(order.id), "status": order.status.value}
+
 
 @router.get("/me", response_model=DeliveryPartnerMeOut)
 async def get_partner_profile(

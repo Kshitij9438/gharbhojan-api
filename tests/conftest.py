@@ -1,0 +1,277 @@
+from collections.abc import AsyncGenerator
+from datetime import datetime, timezone
+from decimal import Decimal
+import hashlib
+import hmac
+import json
+
+import httpx
+import pytest
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from app.core.config import settings
+from app.core.database import Base, get_db
+from app.core.security import create_access_token, hash_password
+from app.main import app as fastapi_app
+from app.models import (
+    CustomerAddress,
+    DeliveryPartnerProfile,
+    FoodCategory,
+    Kitchen,
+    KitchenApplication,
+    KitchenApplicationStatus,
+    Locality,
+    MenuItem,
+    PlatformConfig,
+    User,
+    UserRole,
+)
+from app.workers import tasks as worker_tasks
+
+
+def _test_urls() -> tuple[str, str, str]:
+    base_url = make_url(settings.database_url)
+    test_db_name = f"{base_url.database}_test"
+    admin_url = base_url.set(database="postgres").render_as_string(hide_password=False)
+    test_url = base_url.set(database=test_db_name).render_as_string(hide_password=False)
+    return admin_url, test_url, test_db_name
+
+
+ADMIN_DB_URL, TEST_DB_URL, TEST_DB_NAME = _test_urls()
+
+test_engine = create_async_engine(TEST_DB_URL, poolclass=NullPool, echo=False)
+TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
+
+
+class FakeArqPool:
+    """In-memory arq stand-in that captures enqueued jobs and runs immediate jobs on demand."""
+
+    def __init__(self) -> None:
+        self.jobs: list[dict] = []
+
+    async def enqueue_job(self, func_name: str, *args, _defer_by=None, **kwargs):
+        job = {"func": func_name, "args": args, "defer_by": _defer_by, "ran": False}
+        self.jobs.append(job)
+        return job
+
+    async def run_immediate(self) -> list[str]:
+        """Run all un-deferred jobs (e.g., process_refund, deliver_push_notification) until drained."""
+        results: list[str] = []
+        fn_map = {fn.__name__: fn for fn in worker_tasks.WorkerSettings.functions}
+        while True:
+            pending = [j for j in self.jobs if not j["ran"] and j["defer_by"] is None]
+            if not pending:
+                break
+            for job in pending:
+                job["ran"] = True
+                res = await fn_map[job["func"]]({"redis": self}, *job["args"])
+                results.append(res)
+        return results
+
+
+def sign_upi_webhook(payload: dict, *, secret: str | None = None) -> tuple[bytes, dict[str, str]]:
+    raw = json.dumps(payload).encode("utf-8")
+    sig = hmac.new(
+        (secret or settings.upi_webhook_secret).encode("utf-8"),
+        raw,
+        hashlib.sha256,
+    ).hexdigest()
+    return raw, {"Content-Type": "application/json", "X-Webhook-Signature": sig}
+
+
+@pytest.fixture(scope="session", autouse=True)
+async def prepare_test_database():
+    admin_engine = create_async_engine(ADMIN_DB_URL, isolation_level="AUTOCOMMIT", poolclass=NullPool)
+    async with admin_engine.connect() as conn:
+        exists = (
+            await conn.execute(text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": TEST_DB_NAME})
+        ).scalar_one_or_none()
+        if not exists:
+            await conn.execute(text(f'CREATE DATABASE "{TEST_DB_NAME}"'))
+    await admin_engine.dispose()
+
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    await test_engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+async def clean_tables(monkeypatch):
+    # Ensure both API handlers and arq worker functions hit the isolated test DB
+    monkeypatch.setattr(worker_tasks, "AsyncSessionLocal", TestSessionLocal)
+
+    table_names = ", ".join(f'"{t.name}"' for t in reversed(Base.metadata.sorted_tables))
+    async with test_engine.begin() as conn:
+        await conn.execute(text(f"TRUNCATE TABLE {table_names} RESTART IDENTITY CASCADE"))
+    yield
+
+
+@pytest.fixture
+def fake_arq() -> FakeArqPool:
+    return FakeArqPool()
+
+
+@pytest.fixture
+async def db_session() -> AsyncGenerator[AsyncSession, None]:
+    async with TestSessionLocal() as session:
+        yield session
+
+
+@pytest.fixture
+async def client(fake_arq: FakeArqPool) -> AsyncGenerator[httpx.AsyncClient, None]:
+    async def _override_get_db():
+        async with TestSessionLocal() as session:
+            yield session
+
+    fastapi_app.dependency_overrides[get_db] = _override_get_db
+    fastapi_app.state.arq = fake_arq
+
+    transport = httpx.ASGITransport(app=fastapi_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test/api/v1") as ac:
+        yield ac
+
+    fastapi_app.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def seed_base(db_session: AsyncSession) -> dict:
+    """Fresh baseline actors, Indiranagar locality, approved kitchen, menu item, and online partner."""
+    cfg = PlatformConfig(key="default")
+    db_session.add(cfg)
+
+    locality = Locality(
+        city="Bengaluru",
+        name="Indiranagar",
+        center_lat=Decimal("12.978400"),
+        center_lng=Decimal("77.640800"),
+        service_radius_km=Decimal("4.00"),
+        base_delivery_fee=Decimal("25.00"),
+        per_km_delivery_fee=Decimal("8.00"),
+    )
+    db_session.add(locality)
+    await db_session.flush()
+
+    admin = User(
+        role=UserRole.ADMIN,
+        full_name="Platform Admin",
+        phone="9000000001",
+        email="admin@test.local",
+        password_hash=hash_password("AdminPass123!"),
+    )
+    support = User(
+        role=UserRole.SUPPORT,
+        full_name="Kavitha Support",
+        phone="9000000002",
+        email="support@test.local",
+        password_hash=hash_password("Support123!"),
+    )
+    customer = User(
+        role=UserRole.CUSTOMER,
+        full_name="Ananya Deshmukh",
+        phone="9845023190",
+        email="ananya@test.local",
+        password_hash=hash_password("Customer123!"),
+    )
+    owner = User(
+        role=UserRole.KITCHEN,
+        full_name="Meenakshi Iyer",
+        phone="9880144512",
+        email="meenakshi@test.local",
+        password_hash=hash_password("Kitchen123!"),
+    )
+    partner = User(
+        role=UserRole.DELIVERY,
+        full_name="Vikram Nair",
+        phone="9741288320",
+        email="vikram@test.local",
+        password_hash=hash_password("Delivery123!"),
+    )
+    db_session.add_all([admin, support, customer, owner, partner])
+    await db_session.flush()
+
+    address = CustomerAddress(
+        user_id=customer.id,
+        label="Home",
+        line1="Flat 302, Green Terrace, 12th Main",
+        landmark="Near CMH Road",
+        area="Indiranagar",
+        city="Bengaluru",
+        pincode="560038",
+        latitude=Decimal("12.978400"),
+        longitude=Decimal("77.640800"),
+        is_default=True,
+    )
+    kitchen = Kitchen(
+        owner_id=owner.id,
+        locality_id=locality.id,
+        name="Meenakshi's Dakshin Rasoi",
+        owner_bio="Traditional South Indian homestyle meals.",
+        cuisines=["South Indian", "Homestyle Thali"],
+        specialty="Traditional Sambar & Ghee Dosas",
+        address="14, 10th Cross, HAL 2nd Stage",
+        area="Indiranagar",
+        city="Bengaluru",
+        latitude=Decimal("12.975600"),
+        longitude=Decimal("77.638200"),
+        application_status=KitchenApplicationStatus.APPROVED,
+        is_active=True,
+        is_open=True,
+        daily_capacity=30,
+        fssai_number="DEMO-FSSAI-21226009001421",
+        fssai_category="Registration",
+        rating_avg=Decimal("4.90"),
+        review_count=10,
+    )
+    dp_profile = DeliveryPartnerProfile(
+        user_id=partner.id,
+        vehicle_type="Electric Scooter",
+        vehicle_number="KA-03-EV-4821",
+        is_online=True,
+        current_lat=Decimal("12.977000"),
+        current_lng=Decimal("77.639500"),
+    )
+    db_session.add_all([address, kitchen, dp_profile])
+    await db_session.flush()
+
+    app_rec = KitchenApplication(
+        kitchen_id=kitchen.id,
+        status=KitchenApplicationStatus.APPROVED,
+        decided_at=datetime.now(timezone.utc),
+    )
+    item = MenuItem(
+        kitchen_id=kitchen.id,
+        name="Dakshin Homestyle South Indian Meal",
+        description="Steamed ponni rice, drumstick sambar, rasam, poriyal & curd.",
+        price=Decimal("165.00"),
+        category=FoodCategory.LUNCH,
+        cuisine="South Indian",
+        is_veg=True,
+        prep_time_mins=20,
+    )
+    db_session.add_all([app_rec, item])
+    await db_session.commit()
+
+    def auth_hdr(u: User) -> dict[str, str]:
+        return {"Authorization": f"Bearer {create_access_token(u.id, u.role)}"}
+
+    return {
+        "admin": admin,
+        "support": support,
+        "customer": customer,
+        "owner": owner,
+        "partner": partner,
+        "locality": locality,
+        "address": address,
+        "kitchen": kitchen,
+        "menu_item": item,
+        "admin_h": auth_hdr(admin),
+        "support_h": auth_hdr(support),
+        "cust_h": auth_hdr(customer),
+        "kit_h": auth_hdr(owner),
+        "dp_h": auth_hdr(partner),
+    }
