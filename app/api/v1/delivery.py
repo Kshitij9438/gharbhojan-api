@@ -1,0 +1,397 @@
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import get_db
+from app.core.security import require_roles
+from app.domain.dispatch import dispatch_next_delivery_offer
+from app.models import (
+    DeliveryAssignment,
+    DeliveryOffer,
+    DeliveryOfferStatus,
+    DeliveryPartnerProfile,
+    Kitchen,
+    KitchenLedgerEntry, 
+    LedgerEntryType, 
+    PayoutStatus,
+    Order,
+    OrderEvent,
+    OrderStatus,
+    PaymentMethod,
+    PaymentStatus,
+    PlatformConfig,
+    User,
+    UserRole,
+)
+from app.schemas.slice3 import DeliveryFailureReport, DeliveryOfferOut, PartnerAvailabilityUpdate
+from sqlalchemy.orm import selectinload
+from app.schemas.bridges import ActiveDeliveryOut, DeliveryPartnerMeOut
+
+router = APIRouter(prefix="/delivery", tags=["delivery"])
+
+
+@router.patch("/availability")
+async def set_availability(
+    body: PartnerAvailabilityUpdate,
+    partner: User = Depends(require_roles(UserRole.DELIVERY)),
+    db: AsyncSession = Depends(get_db),
+):
+    profile = (
+        await db.execute(select(DeliveryPartnerProfile).where(DeliveryPartnerProfile.user_id == partner.id))
+    ).scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Delivery partner profile not found")
+
+    profile.is_online = body.is_online
+    if body.current_lat is not None:
+        profile.current_lat = body.current_lat
+    if body.current_lng is not None:
+        profile.current_lng = body.current_lng
+    await db.commit()
+    return {"is_online": profile.is_online}
+
+
+@router.get("/offers", response_model=list[DeliveryOfferOut])
+async def list_pending_offers(
+    partner: User = Depends(require_roles(UserRole.DELIVERY)),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (
+        await db.execute(
+            select(DeliveryOffer, Order, Kitchen)
+            .join(Order, DeliveryOffer.order_id == Order.id)
+            .join(Kitchen, Order.kitchen_id == Kitchen.id)
+            .where(
+                DeliveryOffer.partner_id == partner.id,
+                DeliveryOffer.status == DeliveryOfferStatus.PENDING,
+            )
+        )
+    ).all()
+
+    out: list[DeliveryOfferOut] = []
+    for offer, order, kitchen in rows:
+        # FR-061 & INT-004: Expose only required pickup/drop/COD fields
+        cod_due = order.total_amount if order.payment_method == PaymentMethod.COD else Decimal("0.00")
+        out.append(
+            DeliveryOfferOut(
+                id=offer.id,
+                order_id=order.id,
+                order_code=order.order_code,
+                kitchen_name=kitchen.name,
+                kitchen_area=kitchen.area,
+                delivery_area=order.delivery_address_snapshot.get("area", ""),
+                delivery_address=order.delivery_address_snapshot.get("line1", ""),
+                distance_to_kitchen_km=offer.distance_to_kitchen_km,
+                payout_amount=offer.payout_amount,
+                cod_amount_to_collect=cod_due,
+                status=offer.status,
+                expires_at=offer.expires_at,
+            )
+        )
+    return out
+
+
+@router.post("/offers/{offer_id}/accept")
+async def accept_offer(
+    offer_id: uuid.UUID,
+    partner: User = Depends(require_roles(UserRole.DELIVERY)),
+    db: AsyncSession = Depends(get_db),
+):
+    now = datetime.now(timezone.utc)
+    offer = (
+        await db.execute(
+            select(DeliveryOffer)
+            .where(DeliveryOffer.id == offer_id, DeliveryOffer.partner_id == partner.id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not offer or offer.status != DeliveryOfferStatus.PENDING:
+        raise HTTPException(status_code=409, detail="Offer is no longer available")
+    if now > offer.expires_at:
+        offer.status = DeliveryOfferStatus.EXPIRED
+        await db.commit()
+        raise HTTPException(status_code=409, detail="Offer has expired")
+
+    # Prevent partner from taking concurrent active deliveries
+    active = (
+        await db.execute(
+            select(DeliveryAssignment).where(
+                DeliveryAssignment.partner_id == partner.id,
+                DeliveryAssignment.delivered_at.is_(None),
+                DeliveryAssignment.failed_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if active:
+        raise HTTPException(status_code=409, detail="Complete your current active delivery first")
+
+    order = (await db.execute(select(Order).where(Order.id == offer.order_id).with_for_update())).scalar_one()
+    if order.status != OrderStatus.READY_FOR_PICKUP:
+        raise HTTPException(status_code=409, detail="Order is no longer awaiting pickup assignment")
+
+    offer.status = DeliveryOfferStatus.ACCEPTED
+    offer.responded_at = now
+    order.status = OrderStatus.PARTNER_ASSIGNED
+
+    assignment = DeliveryAssignment(
+        order_id=order.id,
+        partner_id=partner.id,
+        assigned_at=now,
+    )
+    db.add(assignment)
+    db.add(
+        OrderEvent(
+            order_id=order.id,
+            status=OrderStatus.PARTNER_ASSIGNED,
+            actor_id=partner.id,
+            actor_role=partner.role.value,
+            note=f"Delivery partner {partner.full_name} accepted assignment",
+        )
+    )
+    await db.commit()
+    return {"assignment_id": str(assignment.id), "order_id": str(order.id), "status": order.status.value}
+
+
+@router.post("/offers/{offer_id}/reject")
+async def reject_offer(
+    offer_id: uuid.UUID,
+    request: Request,
+    partner: User = Depends(require_roles(UserRole.DELIVERY)),
+    db: AsyncSession = Depends(get_db),
+):
+    offer = (
+        await db.execute(
+            select(DeliveryOffer)
+            .where(DeliveryOffer.id == offer_id, DeliveryOffer.partner_id == partner.id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not offer or offer.status != DeliveryOfferStatus.PENDING:
+        raise HTTPException(status_code=409, detail="Offer is no longer pending")
+
+    offer.status = DeliveryOfferStatus.REJECTED
+    offer.responded_at = datetime.now(timezone.utc)
+
+    order = (await db.execute(select(Order).where(Order.id == offer.order_id).with_for_update())).scalar_one()
+    cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one()
+
+    # FR-060: Immediately retry with next eligible partner
+    await dispatch_next_delivery_offer(db, order=order, cfg=cfg, arq_pool=request.app.state.arq)
+    await db.commit()
+    return {"status": "rejected_and_requeued"}
+
+
+@router.post("/orders/{order_id}/pickup")
+async def mark_picked_up(
+    order_id: uuid.UUID,
+    partner: User = Depends(require_roles(UserRole.DELIVERY)),
+    db: AsyncSession = Depends(get_db),
+):
+    assignment = (
+        await db.execute(
+            select(DeliveryAssignment)
+            .where(DeliveryAssignment.order_id == order_id, DeliveryAssignment.partner_id == partner.id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not assignment:
+        raise HTTPException(status_code=403, detail="You are not assigned to this order")
+
+    order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one()
+    if order.status != OrderStatus.PARTNER_ASSIGNED:
+        raise HTTPException(status_code=409, detail=f"Cannot pick up order in state '{order.status}'")
+
+    now = datetime.now(timezone.utc)
+    assignment.picked_up_at = now
+    order.status = OrderStatus.PICKED_UP
+    db.add(
+        OrderEvent(
+            order_id=order.id,
+            status=OrderStatus.PICKED_UP,
+            actor_id=partner.id,
+            actor_role=partner.role.value,
+            note=f"Picked up from kitchen by {partner.full_name}",
+        )
+    )
+    await db.commit()
+    return {"order_id": str(order.id), "status": order.status.value}
+
+
+@router.post("/orders/{order_id}/complete")
+async def mark_delivered(
+    order_id: uuid.UUID,
+    partner: User = Depends(require_roles(UserRole.DELIVERY)),
+    db: AsyncSession = Depends(get_db),
+):
+    assignment = (
+        await db.execute(
+            select(DeliveryAssignment)
+            .where(DeliveryAssignment.order_id == order_id, DeliveryAssignment.partner_id == partner.id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not assignment:
+        raise HTTPException(status_code=403, detail="You are not assigned to this order")
+
+    order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one()
+    if order.status != OrderStatus.PICKED_UP:
+        raise HTTPException(status_code=409, detail="Order must be picked up before marking delivered")
+
+    now = datetime.now(timezone.utc)
+    assignment.delivered_at = now
+    if order.payment_method == PaymentMethod.COD:
+        assignment.cod_collected = True
+        order.payment_status = PaymentStatus.PAID
+
+    order.status = OrderStatus.DELIVERED
+    profile = (
+        await db.execute(select(DeliveryPartnerProfile).where(DeliveryPartnerProfile.user_id == partner.id))
+    ).scalar_one()
+    profile.completed_deliveries += 1
+
+    db.add(
+        OrderEvent(
+            order_id=order.id,
+            status=OrderStatus.DELIVERED,
+            actor_id=partner.id,
+            actor_role=partner.role.value,
+            note="Delivered to customer",
+        )
+    )
+    commission = (order.subtotal * order.commission_rate_snapshot).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    net_earning = (order.subtotal - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    db.add(
+        KitchenLedgerEntry(
+            kitchen_id=order.kitchen_id,
+            order_id=order.id,
+            entry_type=LedgerEntryType.ORDER_PAYOUT,
+            description=f"Completed order {order.order_code}",
+            gross_amount=order.subtotal,
+            commission_amount=commission,
+            adjustment_amount=Decimal("0.00"),
+            net_amount=net_earning,
+            payout_status=PayoutStatus.PENDING,
+        )
+    )
+    await db.commit()
+    return {"order_id": str(order.id), "status": order.status.value}
+
+
+@router.post("/orders/{order_id}/undeliverable")
+async def report_undeliverable(
+    order_id: uuid.UUID,
+    body: DeliveryFailureReport,
+    partner: User = Depends(require_roles(UserRole.DELIVERY)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-064: Partner reports delivery cannot be completed; escalates for attribution & refund."""
+    assignment = (
+        await db.execute(
+            select(DeliveryAssignment)
+            .where(DeliveryAssignment.order_id == order_id, DeliveryAssignment.partner_id == partner.id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not assignment:
+        raise HTTPException(status_code=403, detail="You are not assigned to this order")
+
+    order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one()
+    if order.status not in (OrderStatus.PARTNER_ASSIGNED, OrderStatus.PICKED_UP):
+        raise HTTPException(status_code=409, detail="Order is not in an active delivery state")
+
+    now = datetime.now(timezone.utc)
+    assignment.failed_at = now
+    assignment.failure_reason = body.reason
+    order.status = OrderStatus.UNDELIVERABLE
+    order.failure_reason = body.reason
+
+    db.add(
+        OrderEvent(
+            order_id=order.id,
+            status=OrderStatus.UNDELIVERABLE,
+            actor_id=partner.id,
+            actor_role=partner.role.value,
+            note=f"Delivery reported undeliverable: {body.reason} (awaiting support/admin fault attribution)",
+        )
+    )
+    await db.commit()
+    return {"order_id": str(order.id), "status": order.status.value}
+
+@router.get("/me", response_model=DeliveryPartnerMeOut)
+async def get_partner_profile(
+    partner: User = Depends(require_roles(UserRole.DELIVERY)),
+    db: AsyncSession = Depends(get_db),
+):
+    profile = (
+        await db.execute(select(DeliveryPartnerProfile).where(DeliveryPartnerProfile.user_id == partner.id))
+    ).scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Delivery partner profile not found")
+
+    return DeliveryPartnerMeOut(
+        user_id=partner.id,
+        full_name=partner.full_name,
+        phone=partner.phone,
+        vehicle_type=profile.vehicle_type,
+        vehicle_number=profile.vehicle_number,
+        is_online=profile.is_online,
+        current_lat=profile.current_lat,
+        current_lng=profile.current_lng,
+        rating_avg=profile.rating_avg,
+        completed_deliveries=profile.completed_deliveries,
+    )
+
+
+@router.get("/active", response_model=ActiveDeliveryOut | None)
+async def get_active_delivery(
+    partner: User = Depends(require_roles(UserRole.DELIVERY)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Returns the partner's current assigned/picked-up run, or null if idle."""
+    row = (
+        await db.execute(
+            select(DeliveryAssignment, Order, Kitchen, User)
+            .join(Order, DeliveryAssignment.order_id == Order.id)
+            .join(Kitchen, Order.kitchen_id == Kitchen.id)
+            .join(User, Order.customer_id == User.id)
+            .options(selectinload(Order.items))
+            .where(
+                DeliveryAssignment.partner_id == partner.id,
+                DeliveryAssignment.delivered_at.is_(None),
+                DeliveryAssignment.failed_at.is_(None),
+                Order.status.in_([OrderStatus.PARTNER_ASSIGNED, OrderStatus.PICKED_UP]),
+            )
+            .order_by(DeliveryAssignment.assigned_at.desc())
+        )
+    ).first()
+
+    if not row:
+        return None
+
+    assignment, order, kitchen, customer = row
+    cod_due = order.total_amount if order.payment_method == PaymentMethod.COD else Decimal("0.00")
+    return ActiveDeliveryOut(
+        assignment_id=assignment.id,
+        order_id=order.id,
+        order_code=order.order_code,
+        status=order.status,
+        kitchen_name=kitchen.name,
+        kitchen_address=kitchen.address,
+        kitchen_area=kitchen.area,
+        customer_name=customer.full_name,
+        customer_phone=customer.phone,
+        delivery_area=order.delivery_address_snapshot.get("area", ""),
+        delivery_address=order.delivery_address_snapshot.get("line1", ""),
+        item_count=sum(i.quantity for i in order.items),
+        payment_method=order.payment_method,
+        payment_status=order.payment_status,
+        cod_amount_to_collect=cod_due,
+        assigned_at=assignment.assigned_at,
+        picked_up_at=assignment.picked_up_at,
+    )

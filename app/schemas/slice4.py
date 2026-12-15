@@ -1,0 +1,178 @@
+from datetime import date, datetime
+from decimal import Decimal
+import uuid
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.models.operations import (
+    FulfilmentStatus,
+    LedgerEntryType,
+    PayoutStatus,
+    SubscriptionPaymentOption,
+    SubscriptionPlanType,
+    SubscriptionStatus,
+    TicketCategory,
+    TicketStatus,
+)
+
+
+class ORMBase(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+# --- Subscriptions ---
+class SubscriptionPlanCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=160)
+    description: str = ""
+    plan_type: SubscriptionPlanType
+    slots: list[str] = Field(min_length=1)
+    eligible_days: list[str] = Field(default_factory=lambda: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])
+    duration_days: int = Field(ge=1, le=31)
+    price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+    per_meal_price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+    capacity: int = Field(default=20, ge=1, le=200)
+    sample_menu: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def enforce_daily_or_monthly_only(self):
+        # FR-051 & BR-019: Daily (1 day) or Monthly (20-31 days) only in MVP
+        if self.plan_type == SubscriptionPlanType.DAILY and self.duration_days != 1:
+            raise ValueError("Daily plans must have duration_days = 1")
+        if self.plan_type == SubscriptionPlanType.MONTHLY and not (20 <= self.duration_days <= 31):
+            raise ValueError("Monthly plans must have duration_days between 20 and 31")
+        return self
+
+
+class SubscriptionPlanOut(ORMBase):
+    id: uuid.UUID
+    kitchen_id: uuid.UUID
+    title: str
+    description: str
+    plan_type: SubscriptionPlanType
+    slots: list[str]
+    eligible_days: list[str]
+    duration_days: int
+    total_meals: int
+    price: Decimal
+    per_meal_price: Decimal
+    capacity: int
+    sample_menu: list[str]
+    is_active: bool
+
+
+class SubscribeRequest(BaseModel):
+    plan_id: uuid.UUID
+    address_id: uuid.UUID
+    payment_option: SubscriptionPaymentOption
+    start_date: date | None = None
+
+
+class FulfilmentOut(ORMBase):
+    id: uuid.UUID
+    scheduled_date: date
+    meal_slot: str
+    status: FulfilmentStatus
+
+
+class CustomerSubscriptionOut(ORMBase):
+    id: uuid.UUID
+    kitchen_id: uuid.UUID
+    plan_id: uuid.UUID
+    plan_title_snapshot: str
+    plan_type: SubscriptionPlanType
+    payment_option: SubscriptionPaymentOption
+    price_snapshot: Decimal
+    per_meal_price_snapshot: Decimal
+    start_date: date
+    status: SubscriptionStatus
+    remaining_meals: int
+    served_meals: int
+    skipped_meals: int
+    fulfilments: list[FulfilmentOut]
+
+
+# --- Reviews ---
+class ReviewCreateRequest(BaseModel):
+    order_id: uuid.UUID
+    rating: int = Field(ge=1, le=5)
+    comment: str = Field(min_length=3, max_length=1000)
+    photo_url: str | None = None
+
+
+class ReviewOut(ORMBase):
+    id: uuid.UUID
+    order_id: uuid.UUID
+    kitchen_id: uuid.UUID
+    rating: int
+    comment: str
+    photo_url: str | None
+    created_at: datetime
+
+
+# --- Support Tickets ---
+class TicketCreateRequest(BaseModel):
+    category: TicketCategory
+    subject: str = Field(min_length=3, max_length=160)
+    description: str = Field(min_length=5, max_length=2000)
+    order_id: uuid.UUID | None = None
+    kitchen_id: uuid.UUID | None = None
+    review_id: uuid.UUID | None = None
+
+
+class TicketResolveRequest(BaseModel):
+    status: TicketStatus
+    resolution_note: str = Field(min_length=5, max_length=2000)
+
+
+class TicketOut(ORMBase):
+    id: uuid.UUID
+    ticket_code: str
+    requester_id: uuid.UUID
+    category: TicketCategory
+    order_id: uuid.UUID | None
+    kitchen_id: uuid.UUID | None
+    review_id: uuid.UUID | None
+    subject: str
+    description: str
+    status: TicketStatus
+    resolution_note: str | None
+    resolved_at: datetime | None
+    created_at: datetime
+
+
+# --- Kitchen Earnings Ledger & Payouts ---
+class PlatformFeeChargeRequest(BaseModel):
+    kitchen_id: uuid.UUID
+    amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
+    description: str = Field(min_length=3, max_length=250)
+
+
+class SettlePayoutRequest(BaseModel):
+    kitchen_id: uuid.UUID
+    provider_reference: str = Field(min_length=4, max_length=120)
+
+
+class LedgerEntryOut(ORMBase):
+    id: uuid.UUID
+    order_id: uuid.UUID | None
+    subscription_id: uuid.UUID | None
+    entry_type: LedgerEntryType
+    description: str
+    gross_amount: Decimal
+    commission_amount: Decimal
+    adjustment_amount: Decimal
+    net_amount: Decimal
+    payout_status: PayoutStatus
+    created_at: datetime
+
+
+class KitchenEarningsSummaryOut(BaseModel):
+    kitchen_id: uuid.UUID
+    order_gross_sales: Decimal
+    customer_meal_plan_gross: Decimal
+    total_commission: Decimal
+    total_adjustments: Decimal
+    kitchen_platform_fees: Decimal
+    pending_payable_balance: Decimal
+    settled_payout_total: Decimal
+    entries: list[LedgerEntryOut]
