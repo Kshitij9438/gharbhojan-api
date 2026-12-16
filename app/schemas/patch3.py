@@ -2,7 +2,7 @@ from datetime import date, datetime
 from decimal import Decimal
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.domain.geo import WEEKDAY_NAMES
 from app.models import (
@@ -26,6 +26,13 @@ class UserProfileUpdate(BaseModel):
     email: str | None = None
     notifications_enabled: bool | None = None
     subscription_reminders: bool | None = None
+
+    @model_validator(mode="after")
+    def reject_null_required_fields(self):
+        for fname in ("full_name", "notifications_enabled", "subscription_reminders"):
+            if fname in self.model_fields_set and getattr(self, fname) is None:
+                raise ValueError(f"'{fname}' cannot be null")
+        return self
 
 
 # --- Admin Config (NFR-016, FR-081, FR-095) ---
@@ -147,6 +154,13 @@ class KitchenProfileUpdate(BaseModel):
             return list(dict.fromkeys(v))
         return v
 
+    @model_validator(mode="after")
+    def reject_null_required_fields(self):
+        for fname in ("name", "owner_bio", "cuisines", "specialty", "operating_days"):
+            if fname in self.model_fields_set and getattr(self, fname) is None:
+                raise ValueError(f"'{fname}' cannot be null")
+        return self
+
 
 class MenuItemUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=140)
@@ -161,6 +175,25 @@ class MenuItemUpdate(BaseModel):
     portion_info: str | None = None
     allowed_order_types: list[str] | None = None
     meal_slots: list[str] | None = None
+
+    @model_validator(mode="after")
+    def reject_null_required_fields(self):
+        for fname in (
+            "name",
+            "description",
+            "price",
+            "category",
+            "cuisine",
+            "is_veg",
+            "is_available",
+            "prep_time_mins",
+            "portion_info",
+            "allowed_order_types",
+            "meal_slots",
+        ):
+            if fname in self.model_fields_set and getattr(self, fname) is None:
+                raise ValueError(f"'{fname}' cannot be null")
+        return self
 
 
 # --- Manual Ledger Adjustment (FR-087) ---
@@ -223,3 +256,9 @@ class NotificationOut(ORMBase):
 class ForceCancelOrderRequest(BaseModel):
     reason: str = Field(min_length=4, max_length=500)
     issue_refund: bool = True
+
+
+class DisputeRefundRequest(BaseModel):
+    amount: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
+    reason: str = Field(min_length=5, max_length=500)
+    debit_kitchen: bool = False

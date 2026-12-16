@@ -11,14 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit
 from app.core.config import settings
 from app.core.database import get_db
-from app.domain.config import get_or_create_platform_config
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
     CustomerSubscription,
     FulfilmentStatus,
     Kitchen,
-    KitchenLedgerEntry,
-    LedgerEntryType,
     Notification,
     NotificationCategory,
     Order,
@@ -26,7 +23,6 @@ from app.models import (
     OrderStatus,
     Payment,
     PaymentStatus,
-    PayoutStatus,
     Refund,
     SubscriptionFulfilment,
     SubscriptionStatus,
@@ -275,28 +271,11 @@ async def upi_payment_webhook(
                     "refund_id": refund_to_process_id,
                 }
 
+            # Bug 2 (FR-085): Activate subscription WITHOUT upfront unearned kitchen credit;
+            # kitchen earns 1/N per meal upon delivery.
             payment.status = PaymentStatus.PAID
             payment.verified_at = now
             sub.status = SubscriptionStatus.ACTIVE
-
-            cfg = await get_or_create_platform_config(db)
-            commission = (sub.price_snapshot * cfg.commission_rate).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
-            )
-            net = (sub.price_snapshot - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            db.add(
-                KitchenLedgerEntry(
-                    kitchen_id=sub.kitchen_id,
-                    subscription_id=sub.id,
-                    entry_type=LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
-                    description=f"Customer meal plan subscription — {sub.plan_title_snapshot}",
-                    gross_amount=sub.price_snapshot,
-                    commission_amount=commission,
-                    adjustment_amount=Decimal("0.00"),
-                    net_amount=net,
-                    payout_status=PayoutStatus.PENDING,
-                )
-            )
             notifs.append(
                 await create_notification(
                     db,

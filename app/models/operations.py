@@ -95,6 +95,7 @@ class SubscriptionPlan(UUIDTimestampMixin, Base):
     capacity: Mapped[int] = mapped_column(Integer, default=20, nullable=False)
     sample_menu: Mapped[list[str]] = mapped_column(ARRAY(Text), default=list, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_veg: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
 
 
 class CustomerSubscription(UUIDTimestampMixin, Base):
@@ -128,6 +129,7 @@ class CustomerSubscription(UUIDTimestampMixin, Base):
         cascade="all, delete-orphan",
         order_by="SubscriptionFulfilment.scheduled_date",
     )
+    is_veg_snapshot: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
 
 
 class SubscriptionFulfilment(UUIDTimestampMixin, Base):
@@ -282,3 +284,4 @@ class KitchenLedgerEntry(UUIDTimestampMixin, Base):
     payout_status: Mapped[PayoutStatus] = mapped_column(
         enum_col(PayoutStatus), default=PayoutStatus.PENDING, nullable=False, index=True
     )
+    idempotency_key: Mapped[str | None] = mapped_column(String(120), unique=True, nullable=True, index=True)

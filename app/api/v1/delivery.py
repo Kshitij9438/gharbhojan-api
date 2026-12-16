@@ -1,9 +1,10 @@
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -11,6 +12,7 @@ from app.core.database import get_db
 from app.core.security import require_roles
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import dispatch_next_delivery_offer, dispatch_waiting_orders
+from app.domain.ledger import credit_order_delivery, credit_subscription_meal_earned
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.domain.subscriptions import maybe_complete_subscription
 from app.models import (
@@ -21,8 +23,6 @@ from app.models import (
     DeliveryPartnerProfile,
     FulfilmentStatus,
     Kitchen,
-    KitchenLedgerEntry,
-    LedgerEntryType,
     Notification,
     NotificationCategory,
     Order,
@@ -31,7 +31,6 @@ from app.models import (
     Payment,
     PaymentMethod,
     PaymentStatus,
-    PayoutStatus,
     SubscriptionFulfilment,
     SubscriptionPaymentOption,
     User,
@@ -149,7 +148,7 @@ async def accept_offer(
                 DeliveryAssignment.failed_at.is_(None),
             )
         )
-    ).scalar_one_or_none()
+    ).scalars().first()
     if active:
         raise HTTPException(status_code=409, detail="Complete your current active delivery first")
 
@@ -186,7 +185,15 @@ async def accept_offer(
         entity_id=str(order.id),
         is_transactional=True,
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Complete your current active delivery first or offer already assigned",
+        ) from exc
+
     await enqueue_push_deliveries(request.app.state.arq, [notif])
     return {"assignment_id": str(assignment.id), "order_id": str(order.id), "status": order.status.value}
 
@@ -358,62 +365,30 @@ async def mark_delivered(
             if f.id == linked_fulfilment.id:
                 f.status = FulfilmentStatus.DELIVERED
 
-        if sub.payment_option == SubscriptionPaymentOption.PER_MEAL:
-            if order.payment_method == PaymentMethod.COD:
-                linked_fulfilment.payment_status = PaymentStatus.PAID
-                cod_pay = (
-                    await db.execute(
-                        select(Payment).where(
-                            Payment.fulfilment_id == linked_fulfilment.id,
-                            Payment.method == PaymentMethod.COD,
-                        )
+        if sub.payment_option == SubscriptionPaymentOption.PER_MEAL and order.payment_method == PaymentMethod.COD:
+            linked_fulfilment.payment_status = PaymentStatus.PAID
+            cod_pay = (
+                await db.execute(
+                    select(Payment).where(
+                        Payment.fulfilment_id == linked_fulfilment.id,
+                        Payment.method == PaymentMethod.COD,
                     )
-                ).scalars().first()
-                if cod_pay:
-                    cod_pay.status = PaymentStatus.PAID
-                    cod_pay.verified_at = now
-
-            commission = (order.subtotal * order.commission_rate_snapshot).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
-            )
-            net_earning = (order.subtotal - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            db.add(
-                KitchenLedgerEntry(
-                    kitchen_id=order.kitchen_id,
-                    order_id=order.id,
-                    subscription_id=sub.id,
-                    entry_type=LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
-                    description=(
-                        f"Per-meal subscription delivery — {sub.plan_title_snapshot} "
-                        f"({linked_fulfilment.scheduled_date} {linked_fulfilment.meal_slot})"
-                    ),
-                    gross_amount=order.subtotal,
-                    commission_amount=commission,
-                    adjustment_amount=Decimal("0.00"),
-                    net_amount=net_earning,
-                    payout_status=PayoutStatus.PENDING,
                 )
-            )
+            ).scalars().first()
+            if cod_pay:
+                cod_pay.status = PaymentStatus.PAID
+                cod_pay.verified_at = now
 
+        # Earned-on-delivery credit for BOTH full_plan (1/N) and per_meal (idempotent)
+        await credit_subscription_meal_earned(
+            db,
+            sub=sub,
+            fulfilment=linked_fulfilment,
+            order=order,
+        )
         maybe_complete_subscription(sub)
     else:
-        commission = (order.subtotal * order.commission_rate_snapshot).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_UP
-        )
-        net_earning = (order.subtotal - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        db.add(
-            KitchenLedgerEntry(
-                kitchen_id=order.kitchen_id,
-                order_id=order.id,
-                entry_type=LedgerEntryType.ORDER_PAYOUT,
-                description=f"Completed order {order.order_code}",
-                gross_amount=order.subtotal,
-                commission_amount=commission,
-                adjustment_amount=Decimal("0.00"),
-                net_amount=net_earning,
-                payout_status=PayoutStatus.PENDING,
-            )
-        )
+        await credit_order_delivery(db, order=order)
 
     notif = await create_notification(
         db,

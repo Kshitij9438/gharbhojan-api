@@ -4,9 +4,11 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
 from app.core.security import require_roles
+from app.domain.geo import haversine_km
 from app.models import (
     DocumentType,
     Kitchen,
@@ -18,6 +20,8 @@ from app.models import (
     UserRole,
     VerificationDocument,
 )
+from app.schemas.bridges import KitchenMeOut, KitchenOwnerProfileOut, VerificationDocOut
+from app.schemas.patch3 import KitchenProfileUpdate, MenuItemUpdate
 from app.schemas.slice1 import (
     ApplicationOut,
     DocumentUploadRequest,
@@ -26,9 +30,6 @@ from app.schemas.slice1 import (
     MenuItemCreate,
     MenuItemOut,
 )
-from sqlalchemy.orm import selectinload
-from app.schemas.bridges import KitchenMeOut, KitchenOwnerProfileOut, VerificationDocOut
-from app.schemas.patch3 import KitchenProfileUpdate, MenuItemUpdate 
 
 router = APIRouter(prefix="/kitchen", tags=["kitchen"])
 
@@ -60,6 +61,18 @@ async def create_kitchen_draft(
     locality = (await db.execute(select(Locality).where(Locality.id == body.locality_id))).scalar_one_or_none()
     if not locality or not locality.is_active:
         raise HTTPException(status_code=400, detail="Locality is not active or does not exist")
+
+    dist_from_center = haversine_km(
+        float(body.latitude),
+        float(body.longitude),
+        float(locality.center_lat),
+        float(locality.center_lng),
+    )
+    if dist_from_center > float(locality.service_radius_km):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Kitchen coordinates are outside the selected locality's {locality.service_radius_km} km boundary",
+        )
 
     kitchen = Kitchen(
         owner_id=user.id,
@@ -198,6 +211,7 @@ async def toggle_menu_item_availability(
     await db.refresh(item)
     return item
 
+
 @router.get("/me", response_model=KitchenMeOut)
 async def get_my_kitchen(
     user: User = Depends(require_roles(UserRole.KITCHEN)),
@@ -230,6 +244,7 @@ async def get_my_kitchen(
         documents=[VerificationDocOut.model_validate(d) for d in (latest_app.documents if latest_app else [])],
         menu_items=[MenuItemOut.model_validate(m) for m in menu_items],
     )
+
 
 @router.patch("/profile", response_model=KitchenOwnerProfileOut)
 async def update_kitchen_profile(

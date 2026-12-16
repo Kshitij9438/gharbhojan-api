@@ -5,22 +5,16 @@ import uuid
 from sqlalchemy import select
 
 from app.domain.geo import IST, ist_today
-from app.models import DeliveryAssignment, Kitchen, OrderStatus, SubscriptionStatus
+from app.models import DeliveryAssignment, OrderStatus, SubscriptionStatus
 from app.workers.tasks import auto_dispatch_due_fulfilments
 from tests.conftest import sign_upi_webhook
 
 
 async def test_failed_subscription_order_reconciles_refunds_and_reverses_ledger(client, seed_base, fake_arq):
-    """Bugs 1 & 2: Cancelled/undeliverable subscription order reconciles fulfilment, refunds linked payment & reverses ledger."""
-    cust_h, kit_h, dp_h, sup_h = (
-        seed_base["cust_h"],
-        seed_base["kit_h"],
-        seed_base["dp_h"],
-        seed_base["support_h"],
-    )
+    """Cancelled subscription order reconciles fulfilment, refunds linked payment, and leaves kitchen unearned balance at 0."""
+    cust_h, kit_h = seed_base["cust_h"], seed_base["kit_h"]
     addr_id = str(seed_base["address"].id)
 
-    # 20-day FULL_PLAN (₹2000 -> ₹100/meal; upfront net credit = ₹1760 -> ₹88/meal)
     plan = (
         await client.post(
             "/subscriptions/plans",
@@ -67,7 +61,7 @@ async def test_failed_subscription_order_reconciles_refunds_and_reverses_ledger(
     assert can.status_code == 200
     await fake_arq.run_immediate()
 
-    # Fulfilment moved to CANCELLED (not stuck SCHEDULED), pro-rata ₹100 refunded with non-null payment_id, ledger reversed by ₹88!
+    # Fulfilment moved to CANCELLED, pro-rata ₹100 refunded with non-null payment_id, kitchen balance remains ₹0.00
     mine = (await client.get("/subscriptions/mine", headers=cust_h)).json()[0]
     assert mine["fulfilments"][0]["status"] == "cancelled"
 
@@ -78,7 +72,7 @@ async def test_failed_subscription_order_reconciles_refunds_and_reverses_ledger(
     assert Decimal(refunds[0]["amount"]) == Decimal("100.00")
 
     ledger = (await client.get("/ledger/kitchen/me", headers=kit_h)).json()
-    assert Decimal(ledger["pending_payable_balance"]) == Decimal("1672.00")  # 1760 - 88
+    assert Decimal(ledger["pending_payable_balance"]) == Decimal("0.00")
 
 
 async def test_manual_acceptance_subscription_mode_and_auto_dispatch_cron(client, seed_base, fake_arq):

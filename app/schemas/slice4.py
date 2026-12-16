@@ -33,6 +33,7 @@ class SubscriptionPlanCreate(BaseModel):
     per_meal_price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     capacity: int = Field(default=20, ge=1, le=200)
     sample_menu: list[str] = Field(default_factory=list)
+    is_veg: bool = True
 
     @model_validator(mode="after")
     def enforce_daily_or_monthly_only(self):
@@ -66,6 +67,7 @@ class SubscriptionPlanOut(ORMBase):
     capacity: int
     sample_menu: list[str]
     is_active: bool
+    is_veg: bool = True
 
 
 class SubscribeRequest(BaseModel):
@@ -106,6 +108,7 @@ class CustomerSubscriptionOut(ORMBase):
     refund_initiated: bool = False
     fulfilments: list[FulfilmentOut]
     missed_meals: int = 0
+    is_veg_snapshot: bool = True
 
 # --- Reviews ---
 class ReviewCreateRequest(BaseModel):
@@ -192,6 +195,8 @@ class KitchenEarningsSummaryOut(BaseModel):
     pending_payable_balance: Decimal
     settled_payout_total: Decimal
     entries: list[LedgerEntryOut]
+    completed_order_count: int = 0 
+    total_refund_reversals: Decimal = Decimal("0.00")
 
 
 

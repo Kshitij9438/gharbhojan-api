@@ -18,13 +18,13 @@ from app.models import (
     User,
     UserRole,
 )
+from app.schemas.patch3 import LedgerAdjustmentRequest
 from app.schemas.slice4 import (
     KitchenEarningsSummaryOut,
     LedgerEntryOut,
     PlatformFeeChargeRequest,
     SettlePayoutRequest,
 )
-from app.schemas.patch3 import LedgerAdjustmentRequest 
 
 router = APIRouter(prefix="/ledger", tags=["ledger"])
 
@@ -49,17 +49,24 @@ async def _build_summary(db: AsyncSession, kitchen_id: uuid.UUID) -> KitchenEarn
         (abs(e.net_amount) for e in entries if e.entry_type == LedgerEntryType.KITCHEN_PLATFORM_FEE),
         Decimal("0.00"),
     )
-    # Pending balance includes pending payouts, negative adjustments, AND uncollected platform fees
+    completed_order_count = sum(
+        1 for e in entries if e.entry_type in (LedgerEntryType.ORDER_PAYOUT, LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION)
+    )
+    refund_reversals = sum(
+        (abs(e.net_amount) for e in entries if e.entry_type == LedgerEntryType.ADJUSTMENT and e.net_amount < 0),
+        Decimal("0.00"),
+    )
     pending_balance = sum((e.net_amount for e in entries if e.payout_status == PayoutStatus.PENDING), Decimal("0.00"))
-    # Settled payout total reconciles directly with KitchenPayout records (entries linked to a payout_id)
     settled_total = sum((e.net_amount for e in entries if e.payout_id is not None), Decimal("0.00"))
 
     return KitchenEarningsSummaryOut(
         kitchen_id=kitchen_id,
+        completed_order_count=completed_order_count,
         order_gross_sales=order_gross,
         customer_meal_plan_gross=meal_plan_gross,
         total_commission=commission,
         total_adjustments=adjustments,
+        total_refund_reversals=refund_reversals,
         kitchen_platform_fees=platform_fees,
         pending_payable_balance=pending_balance,
         settled_payout_total=settled_total,
@@ -177,6 +184,7 @@ async def settle_kitchen_payout(
         "amount": str(total),
         "provider_reference": payout.provider_reference,
     }
+
 
 @router.post("/admin/adjustment", response_model=LedgerEntryOut, status_code=status.HTTP_201_CREATED)
 async def post_ledger_adjustment(

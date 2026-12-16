@@ -67,6 +67,8 @@ from app.schemas.slice2 import (
     KitchenRejectOrCancelRequest,
     OrderCreateRequest,
     OrderOut,
+    OrderQuoteItemOut,
+    OrderQuoteOut,
     PaymentSelectRequest,
     PaymentSelectResponse,
     RefundOut,
@@ -81,10 +83,13 @@ def _serialize_order(
     *,
     has_accepted_assignment: bool = False,
 ) -> OrderOut:
-    """INT-004: Redact doorstep address & precise GPS coordinates for unauthorized roles."""
+    """INT-004: Redact doorstep address & precise GPS coordinates for unauthorized roles or non-active runs."""
     out = OrderOut.model_validate(order)
     snap = dict(out.delivery_address_snapshot)
-    if role == UserRole.KITCHEN or (role == UserRole.DELIVERY and not has_accepted_assignment):
+    is_active_delivery = order.status in (OrderStatus.PARTNER_ASSIGNED, OrderStatus.PICKED_UP)
+    if role == UserRole.KITCHEN or (
+        role == UserRole.DELIVERY and not (has_accepted_assignment and is_active_delivery)
+    ):
         out.delivery_address_snapshot = {
             "area": snap.get("area"),
             "city": snap.get("city"),
@@ -120,6 +125,180 @@ async def _assert_kitchen_owns_order(db: AsyncSession, owner: User, order: Order
     if not kitchen or kitchen.id != order.kitchen_id:
         raise HTTPException(status_code=403, detail="You do not have access to this order")
     return kitchen
+
+
+@router.post("/quote", response_model=OrderQuoteOut)
+async def quote_order(
+    body: OrderCreateRequest,
+    customer: User = Depends(require_roles(UserRole.CUSTOMER)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-030, FR-033, FR-095: Preview exact item totals, distance delivery fee & COD eligibility before checkout."""
+    today_ist = ist_today()
+    if body.order_type == OrderType.IMMEDIATE:
+        service_date = today_ist
+    else:
+        if not body.scheduled_slot:
+            raise HTTPException(status_code=422, detail="scheduled_slot is required for scheduled or pre-order meals")
+        service_date = body.scheduled_date or (
+            today_ist if body.order_type == OrderType.SCHEDULED else today_ist + timedelta(days=1)
+        )
+        if service_date < today_ist:
+            raise HTTPException(status_code=422, detail="scheduled_date cannot be in the past")
+        if body.order_type == OrderType.PREORDER and service_date <= today_ist:
+            raise HTTPException(status_code=422, detail="Pre-orders must be scheduled for a future date (IST)")
+
+    addr = (
+        await db.execute(
+            select(CustomerAddress).where(
+                CustomerAddress.id == body.address_id, CustomerAddress.user_id == customer.id
+            )
+        )
+    ).scalar_one_or_none()
+    if not addr or addr.latitude is None or addr.longitude is None:
+        raise HTTPException(status_code=400, detail="Valid delivery address with coordinates is required")
+
+    row = (
+        await db.execute(
+            select(Kitchen, Locality)
+            .join(Locality, Kitchen.locality_id == Locality.id)
+            .where(Kitchen.id == body.kitchen_id)
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Kitchen not found")
+    kitchen, locality = row
+
+    if kitchen.application_status != KitchenApplicationStatus.APPROVED or not kitchen.is_active or not locality.is_active:
+        raise HTTPException(status_code=400, detail="Kitchen is not approved or active")
+    if not is_fssai_valid(kitchen.fssai_valid_until):
+        raise HTTPException(status_code=400, detail="Kitchen FSSAI licence has expired")
+    if body.order_type == OrderType.IMMEDIATE and not kitchen.is_open:
+        raise HTTPException(status_code=400, detail="Kitchen is currently closed for immediate orders")
+
+    service_day = WEEKDAY_NAMES[service_date.weekday()]
+    if service_day not in (kitchen.operating_days or []):
+        raise HTTPException(status_code=400, detail=f"Kitchen does not operate on {service_day}")
+    if body.order_type == OrderType.IMMEDIATE and not is_within_operating_hours(
+        kitchen.operating_hours, ist_now().time()
+    ):
+        raise HTTPException(status_code=400, detail=f"Kitchen is outside operating hours ({kitchen.operating_hours})")
+
+    matched_slot: str | None = None
+    if body.order_type != OrderType.IMMEDIATE:
+        matched_slot = match_meal_slot(body.scheduled_slot or "", kitchen.meal_slots)
+        if matched_slot is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Slot '{body.scheduled_slot}' is not supported by this kitchen (available: {kitchen.meal_slots})",
+            )
+        slot_time = extract_slot_time(body.scheduled_slot or "")
+        if slot_time is not None and not is_within_operating_hours(kitchen.operating_hours, slot_time):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Requested slot time '{body.scheduled_slot}' is outside kitchen operating hours ({kitchen.operating_hours})",
+            )
+
+    dist = haversine_km(float(addr.latitude), float(addr.longitude), float(kitchen.latitude), float(kitchen.longitude))
+    if dist > float(locality.service_radius_km):
+        raise HTTPException(status_code=400, detail="Delivery address is outside this kitchen's serviceable area")
+
+    day_count = (
+        await db.execute(
+            select(func.count(Order.id)).where(
+                Order.kitchen_id == kitchen.id,
+                Order.service_date == service_date,
+                Order.status.notin_([OrderStatus.REJECTED, OrderStatus.CANCELLED]),
+            )
+        )
+    ).scalar_one()
+    if day_count >= kitchen.daily_capacity:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Kitchen has reached its daily order capacity for {service_date.isoformat()}",
+        )
+
+    requested_ids = {item.menu_item_id for item in body.items}
+    menu_rows = (
+        await db.execute(
+            select(MenuItem).where(
+                MenuItem.id.in_(requested_ids),
+                MenuItem.kitchen_id == kitchen.id,
+                MenuItem.is_active.is_(True),
+            )
+        )
+    ).scalars().all()
+    menu_map = {m.id: m for m in menu_rows}
+    if len(menu_map) != len(requested_ids):
+        raise HTTPException(status_code=400, detail="All items must belong to this single kitchen and be active")
+
+    subtotal = Decimal("0.00")
+    max_prep = 15
+    quote_items: list[OrderQuoteItemOut] = []
+    for line in body.items:
+        m = menu_map[line.menu_item_id]
+        if not m.is_available:
+            raise HTTPException(status_code=400, detail=f"Item '{m.name}' is currently unavailable")
+        if body.order_type.value not in m.allowed_order_types:
+            raise HTTPException(status_code=400, detail=f"Item '{m.name}' is not available for {body.order_type.value} orders")
+        if matched_slot is not None and m.meal_slots and matched_slot not in m.meal_slots:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Item '{m.name}' is not available for the '{matched_slot}' meal slot",
+            )
+        line_total = (m.price * line.quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        subtotal += line_total
+        max_prep = max(max_prep, m.prep_time_mins)
+        quote_items.append(
+            OrderQuoteItemOut(
+                menu_item_id=m.id,
+                item_name=m.name,
+                unit_price=m.price,
+                quantity=line.quantity,
+                line_total=line_total,
+                is_veg=m.is_veg,
+            )
+        )
+
+    cfg = await get_or_create_platform_config(db)
+    dist_dec = Decimal(str(dist)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    delivery_fee = (locality.base_delivery_fee + (dist_dec * locality.per_km_delivery_fee)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    total_amount = (subtotal + delivery_fee).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    completed_count = (
+        await db.execute(
+            select(func.count(Order.id)).where(
+                Order.customer_id == customer.id, Order.status == OrderStatus.DELIVERED
+            )
+        )
+    ).scalar_one()
+    cod_eligible = True
+    cod_reason: str | None = None
+    now = utcnow()
+    if total_amount > cfg.max_cod_amount:
+        cod_eligible, cod_reason = False, f"COD is not available above ₹{cfg.max_cod_amount}"
+    elif cfg.cod_require_prepaid_first_order and completed_count == 0:
+        cod_eligible, cod_reason = False, "First order must be prepaid via UPI"
+    elif customer.cod_suspended_until and customer.cod_suspended_until > now:
+        cod_eligible, cod_reason = False, "COD is temporarily suspended on your account"
+
+    return OrderQuoteOut(
+        kitchen_id=kitchen.id,
+        kitchen_name=kitchen.name,
+        order_type=body.order_type,
+        service_date=service_date,
+        scheduled_slot=body.scheduled_slot,
+        distance_km=dist_dec,
+        subtotal=subtotal,
+        delivery_fee=delivery_fee,
+        total_amount=total_amount,
+        estimated_prep_mins=max_prep,
+        cod_eligible=cod_eligible,
+        cod_ineligible_reason=cod_reason,
+        items=quote_items,
+    )
 
 
 @router.post("", response_model=OrderOut, status_code=status.HTTP_201_CREATED)
@@ -403,6 +582,7 @@ async def get_order(
     if user.role == UserRole.KITCHEN:
         await _assert_kitchen_owns_order(db, user, order)
     if user.role == UserRole.DELIVERY:
+        # Use .scalars().first() because retried offers create multiple rows for (order_id, partner_id)
         has_assignment = (
             await db.execute(
                 select(DeliveryAssignment.id).where(
@@ -411,7 +591,7 @@ async def get_order(
                     DeliveryAssignment.failed_at.is_(None),
                 )
             )
-        ).scalar_one_or_none()
+        ).scalars().first()
         has_offer = (
             await db.execute(
                 select(DeliveryOffer.id).where(
@@ -419,7 +599,7 @@ async def get_order(
                     DeliveryOffer.partner_id == user.id,
                 )
             )
-        ).scalar_one_or_none()
+        ).scalars().first()
         if not has_assignment and not has_offer:
             raise HTTPException(status_code=403, detail="Access denied")
         has_accepted_assignment = has_assignment is not None
@@ -520,7 +700,17 @@ async def accept_order(
     db: AsyncSession = Depends(get_db),
 ):
     order = await _load_order(db, order_id, for_update=True)
-    await _assert_kitchen_owns_order(db, owner, order)
+    kitchen = await _assert_kitchen_owns_order(db, owner, order)
+
+    # FR-010, FR-011, NFR-018: Suspended or FSSAI-lapsed kitchens cannot accept pending orders
+    if kitchen.application_status != KitchenApplicationStatus.APPROVED or not kitchen.is_active:
+        raise HTTPException(status_code=403, detail="Suspended or inactive kitchen cannot accept orders")
+    if not is_fssai_valid(kitchen.fssai_valid_until):
+        raise HTTPException(
+            status_code=403,
+            detail="Kitchen with missing or expired FSSAI licence cannot accept orders",
+        )
+
     cfg = await get_or_create_platform_config(db)
 
     try:
@@ -535,7 +725,6 @@ async def accept_order(
                 issue_refund=True,
             )
             db.add(OrderEvent(order_id=order.id, status=OrderStatus.REJECTED, actor_role="system", note=exc.message))
-            # Bug 1: Manual-mode subscription timeouts refund without penalizing kitchen reliability
             if not is_sub_order:
                 await record_kitchen_incident(
                     db,

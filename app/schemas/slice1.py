@@ -66,7 +66,23 @@ class AddressOut(ORMBase):
     latitude: Decimal | None
     longitude: Decimal | None
     is_default: bool
+class AddressUpdate(BaseModel):
+    label: str | None = Field(default=None, min_length=1, max_length=50)
+    line1: str | None = Field(default=None, min_length=4)
+    landmark: str | None = None
+    area: str | None = Field(default=None, min_length=2, max_length=100)
+    city: str | None = Field(default=None, min_length=2, max_length=100)
+    pincode: str | None = Field(default=None, min_length=4, max_length=12)
+    latitude: Decimal | None = None
+    longitude: Decimal | None = None
+    is_default: bool | None = None
 
+    @model_validator(mode="after")
+    def reject_null_required_fields(self):
+        for fname in ("label", "line1", "area", "city", "pincode", "is_default"):
+            if fname in self.model_fields_set and getattr(self, fname) is None:
+                raise ValueError(f"'{fname}' cannot be null")
+        return self
 
 # --- Localities (Admin) ---
 class LocalityCreate(BaseModel):
@@ -103,7 +119,7 @@ class KitchenCreateRequest(BaseModel):
     longitude: Decimal
     fssai_number: str = Field(min_length=5, max_length=64)
     fssai_category: str = Field(min_length=3, max_length=64)
-    fssai_valid_until: date | None = None
+    
 
 
 class DocumentUploadRequest(BaseModel):

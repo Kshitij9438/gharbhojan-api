@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -10,10 +11,12 @@ from app.core.database import get_db
 from app.core.security import require_roles
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import dispatch_waiting_orders
+from app.domain.ledger import post_dispute_refund_reversal
 from app.domain.notifications import create_notification, enqueue_push_deliveries
-from app.domain.subscriptions import reconcile_failed_subscription_order
+from app.domain.subscriptions import reconcile_failed_subscription_order, remaining_refundable_amount
 from app.models import (
     AccountStatus,
+    CustomerSubscription,
     DeliveryAssignment,
     DeliveryOffer,
     DeliveryOfferStatus,
@@ -31,11 +34,13 @@ from app.models import (
     PaymentMethod,
     PaymentStatus,
     Refund,
+    SubscriptionFulfilment,
+    SubscriptionPaymentOption,
     UndeliverableResolution,
     User,
     UserRole,
 )
-from app.schemas.patch3 import ForceCancelOrderRequest
+from app.schemas.patch3 import DisputeRefundRequest, ForceCancelOrderRequest
 from app.schemas.slice3 import AdminManualAssignRequest, KitchenIncidentOut, UndeliverableResolveRequest
 
 router = APIRouter(prefix="/operations", tags=["operations"])
@@ -143,6 +148,146 @@ async def resolve_undeliverable_order(
         "fault_attribution": body.fault_attribution.value,
         "refund_issued": refund_issued,
         "refund_id": refund_id,
+    }
+
+
+@router.post("/orders/{order_id}/dispute-refund")
+async def issue_dispute_refund(
+    order_id: uuid.UUID,
+    body: DisputeRefundRequest,
+    request: Request,
+    staff: User = Depends(require_roles(UserRole.SUPPORT, UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-071 & OQ-019: Post-delivery or post-attribution dispute refund with audit trail & optional kitchen debit."""
+    order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.status not in (OrderStatus.DELIVERED, OrderStatus.UNDELIVERABLE):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Dispute refunds apply to delivered or undeliverable orders (current: '{order.status.value}')",
+        )
+
+    linked_f = (
+        await db.execute(select(SubscriptionFulfilment).where(SubscriptionFulfilment.order_id == order.id))
+    ).scalar_one_or_none()
+
+    paid_payment: Payment | None = None
+    sub_id: uuid.UUID | None = None
+    default_cap = order.total_amount
+
+    if linked_f is not None:
+        sub = (
+            await db.execute(
+                select(CustomerSubscription)
+                .where(CustomerSubscription.id == linked_f.subscription_id)
+                .with_for_update()
+            )
+        ).scalar_one()
+        sub_id = sub.id
+        if sub.payment_option == SubscriptionPaymentOption.FULL_PLAN:
+            paid_payment = (
+                await db.execute(
+                    select(Payment).where(
+                        Payment.subscription_id == sub.id, Payment.status == PaymentStatus.PAID
+                    )
+                )
+            ).scalars().first()
+            meal_ids = (
+                await db.execute(
+                    select(SubscriptionFulfilment.id).where(SubscriptionFulfilment.subscription_id == sub.id)
+                )
+            ).scalars().all()
+            if meal_ids:
+                default_cap = (sub.price_snapshot / Decimal(len(meal_ids))).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+        else:
+            paid_payment = (
+                await db.execute(
+                    select(Payment).where(
+                        Payment.fulfilment_id == linked_f.id,
+                        Payment.status == PaymentStatus.PAID,
+                        Payment.method == PaymentMethod.UPI,
+                    )
+                )
+            ).scalars().first()
+    else:
+        paid_payment = (
+            await db.execute(
+                select(Payment).where(
+                    Payment.order_id == order.id,
+                    Payment.status == PaymentStatus.PAID,
+                    Payment.method == PaymentMethod.UPI,
+                )
+            )
+        ).scalars().first()
+
+    if not paid_payment:
+        raise HTTPException(status_code=409, detail="No paid UPI payment found to refund for this order")
+
+    max_refundable = await remaining_refundable_amount(db, paid_payment)
+    if max_refundable <= Decimal("0.00"):
+        raise HTTPException(status_code=409, detail="Payment has already been fully refunded")
+
+    if body.amount is not None:
+        if body.amount > default_cap:
+            raise HTTPException(status_code=422, detail=f"Refund amount cannot exceed ₹{default_cap}")
+        if body.amount > max_refundable:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Refund amount exceeds remaining refundable balance ₹{max_refundable}",
+            )
+        refund_amt = body.amount
+    else:
+        refund_amt = min(default_cap, max_refundable)
+
+    refund = Refund(
+        order_id=None if linked_f is not None else order.id,
+        fulfilment_id=linked_f.id if linked_f is not None else None,
+        payment_id=paid_payment.id,
+        amount=refund_amt,
+        reason=f"Support dispute refund: {body.reason}",
+    )
+    db.add(refund)
+    await db.flush()
+
+    ledger_debited = False
+    if body.debit_kitchen:
+        rev = await post_dispute_refund_reversal(db, order=order, refund=refund, subscription_id=sub_id)
+        ledger_debited = rev is not None
+
+    db.add(
+        OrderEvent(
+            order_id=order.id,
+            status=order.status,
+            actor_id=staff.id,
+            actor_role=staff.role.value,
+            note=f"Support dispute refund of ₹{refund_amt} initiated: {body.reason}",
+        )
+    )
+    record_audit(
+        db,
+        actor=staff,
+        action="order.dispute_refund_issued",
+        target_type="order",
+        target_id=str(order.id),
+        reason=body.reason,
+        details={
+            "refund_id": str(refund.id),
+            "amount": str(refund_amt),
+            "debit_kitchen": body.debit_kitchen,
+            "ledger_debited": ledger_debited,
+        },
+    )
+    await db.commit()
+    await request.app.state.arq.enqueue_job("process_refund", str(refund.id))
+    return {
+        "order_id": str(order.id),
+        "refund_id": str(refund.id),
+        "amount": str(refund_amt),
+        "ledger_debited": ledger_debited,
     }
 
 

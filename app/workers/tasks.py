@@ -28,7 +28,6 @@ from app.domain.notifications import create_notification
 from app.domain.subscriptions import (
     materialize_fulfilment_order,
     maybe_complete_subscription,
-    post_capped_subscription_reversal,
     reconcile_failed_subscription_order,
     remaining_refundable_amount,
 )
@@ -57,9 +56,11 @@ from app.models import (
     UserDeviceToken,
 )
 
+MAX_OUTBOX_ATTEMPTS = 5
+
 
 async def deliver_push_notification(ctx, notification_id: str) -> str:
-    """FR-090 & FR-093: Deliver push to active user device tokens and record sent/failed + provider ref."""
+    """FR-090 & FR-093: Deliver push to active user device tokens and track attempt count / status."""
     now = datetime.now(timezone.utc)
     async with AsyncSessionLocal() as db:
         notif = (
@@ -70,6 +71,7 @@ async def deliver_push_notification(ctx, notification_id: str) -> str:
         if not notif or not notif.push_eligible or notif.delivery_status == NotificationDeliveryStatus.SENT:
             return "noop"
 
+        notif.attempt_count += 1
         tokens = (
             await db.execute(
                 select(UserDeviceToken).where(
@@ -82,25 +84,28 @@ async def deliver_push_notification(ctx, notification_id: str) -> str:
         if not tokens:
             notif.delivery_status = NotificationDeliveryStatus.FAILED
             notif.failure_reason = "No active push device token registered for user"
+            notif.next_retry_at = None
             await db.commit()
             return "failed_no_device"
 
         if all(t.token.startswith("INVALID_") for t in tokens):
             notif.delivery_status = NotificationDeliveryStatus.FAILED
             notif.failure_reason = "Push provider rejected device token"
+            notif.next_retry_at = None
             await db.commit()
             return "failed_invalid_token"
 
         notif.delivery_status = NotificationDeliveryStatus.SENT
         notif.provider_reference = f"PUSH_DEV_{secrets.token_hex(6).upper()}"
         notif.failure_reason = None
+        notif.next_retry_at = None
         notif.push_delivered_at = now
         await db.commit()
         return "delivered"
 
 
 async def expire_unaccepted_order(ctx, order_id: str) -> str:
-    """FR-037 & FR-097 (Bug 1): Auto-reject after 2 minutes; reconcile subscription orders without penalizing kitchen."""
+    """FR-037 & FR-097: Auto-reject after 2 minutes; reconcile subscription orders without penalizing kitchen."""
     now = datetime.now(timezone.utc)
     notif_id: str | None = None
     sub_refund_id: str | None = None
@@ -371,7 +376,7 @@ async def expire_delivery_offer(ctx, offer_id: str) -> str:
 
 
 async def process_refund(ctx, refund_id: str) -> str:
-    """FR-048, FR-070, FR-072: Execute refund via provider adapter and notify customer."""
+    """FR-048, FR-070, FR-072: Execute refund via provider adapter, track attempts & notify customer."""
     now = datetime.now(timezone.utc)
     notif_id: str | None = None
     async with AsyncSessionLocal() as db:
@@ -383,9 +388,11 @@ async def process_refund(ctx, refund_id: str) -> str:
         if not refund or refund.status != RefundStatus.INITIATED:
             return "noop"
 
+        refund.attempt_count += 1
         refund.provider_refund_ref = f"RFND_DEV_{secrets.token_hex(6).upper()}"
         refund.status = RefundStatus.COMPLETED
         refund.processed_at = now
+        refund.next_retry_at = None
 
         customer_id: uuid.UUID | None = None
         if refund.order_id is not None:
@@ -454,7 +461,7 @@ async def process_refund(ctx, refund_id: str) -> str:
 
 
 async def auto_dispatch_due_fulfilments(ctx, *, now_ist: datetime | None = None) -> int:
-    """Bug 1: Dispatch today's paid meals ONLY inside the slot lead window when kitchen is open & within operating hours."""
+    """Dispatch today's paid meals ONLY inside the slot lead window when kitchen is open & within operating hours."""
     current_ist = now_ist or ist_now()
     today_ist = current_ist.date()
     today_name = WEEKDAY_NAMES[today_ist.weekday()]
@@ -504,7 +511,6 @@ async def auto_dispatch_due_fulfilments(ctx, *, now_ist: datetime | None = None)
             if not fulfilment or fulfilment.status != FulfilmentStatus.SCHEDULED or fulfilment.order_id is not None:
                 continue
 
-            # Only dispatch inside [slot_time - lead_minutes, slot_time + 60m] IST
             if not is_slot_ready_for_dispatch(
                 fulfilment.meal_slot,
                 current_time_ist,
@@ -556,7 +562,7 @@ async def auto_dispatch_due_fulfilments(ctx, *, now_ist: datetime | None = None)
 
 
 async def resolve_missed_fulfilments(ctx) -> int:
-    """Mark past-dated SCHEDULED meals MISSED, auto-refund prepaid meals (capped) & post capped ledger reversals."""
+    """Mark past-dated SCHEDULED meals MISSED and auto-refund prepaid meals (kitchen was never credited upfront)."""
     today_ist = ist_today()
     refund_ids: list[str] = []
     notif_ids: list[str] = []
@@ -665,16 +671,6 @@ async def resolve_missed_fulfilments(ctx) -> int:
                         refund_ids.append(str(refund.id))
                         refund_amount = amt
 
-                        await post_capped_subscription_reversal(
-                            db,
-                            sub=sub,
-                            ratio=ratio,
-                            description=(
-                                f"Reversal for missed meal — {sub.plan_title_snapshot} "
-                                f"({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})"
-                            ),
-                        )
-
             maybe_complete_subscription(sub)
 
             notif = await create_notification(
@@ -703,9 +699,14 @@ async def resolve_missed_fulfilments(ctx) -> int:
     return resolved
 
 
-async def sweep_overdue_timers(ctx) -> dict[str, int]:
-    """NFR-004: Periodic safety net for overdue timers, waiting dispatch, slot-windowed auto-dispatch & missed meals."""
+async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict[str, int]:
+    """
+    NFR-004 & Postgres-as-outbox: Periodic safety net for overdue timers, waiting dispatch,
+    slot-windowed auto-dispatch, missed meals, and orphaned INITIATED refunds / QUEUED pushes.
+    """
     now = datetime.now(timezone.utc)
+    outbox_cutoff = now - timedelta(seconds=outbox_min_age_seconds)
+
     async with AsyncSessionLocal() as db:
         overdue_accept_ids = [
             str(oid)
@@ -765,6 +766,33 @@ async def sweep_overdue_timers(ctx) -> dict[str, int]:
                 )
             ).scalars().all()
         ]
+        stuck_refund_ids = [
+            str(rid)
+            for rid in (
+                await db.execute(
+                    select(Refund.id).where(
+                        Refund.status == RefundStatus.INITIATED,
+                        Refund.created_at <= outbox_cutoff,
+                        Refund.attempt_count < MAX_OUTBOX_ATTEMPTS,
+                        (Refund.next_retry_at.is_(None) | (Refund.next_retry_at <= now)),
+                    )
+                )
+            ).scalars().all()
+        ]
+        stuck_push_ids = [
+            str(nid)
+            for nid in (
+                await db.execute(
+                    select(Notification.id).where(
+                        Notification.push_eligible.is_(True),
+                        Notification.delivery_status == NotificationDeliveryStatus.QUEUED,
+                        Notification.created_at <= outbox_cutoff,
+                        Notification.attempt_count < MAX_OUTBOX_ATTEMPTS,
+                        (Notification.next_retry_at.is_(None) | (Notification.next_retry_at <= now)),
+                    )
+                )
+            ).scalars().all()
+        ]
 
     counts = {
         "unaccepted_orders": 0,
@@ -775,6 +803,8 @@ async def sweep_overdue_timers(ctx) -> dict[str, int]:
         "waiting_orders_dispatched": 0,
         "auto_dispatched_fulfilments": 0,
         "missed_fulfilments": 0,
+        "stuck_refunds_processed": 0,
+        "stuck_pushes_processed": 0,
     }
     for oid in overdue_accept_ids:
         if await expire_unaccepted_order(ctx, oid) == "rejected":
@@ -809,6 +839,15 @@ async def sweep_overdue_timers(ctx) -> dict[str, int]:
 
     counts["auto_dispatched_fulfilments"] = await auto_dispatch_due_fulfilments(ctx)
     counts["missed_fulfilments"] = await resolve_missed_fulfilments(ctx)
+
+    for rid in stuck_refund_ids:
+        if await process_refund(ctx, rid) == "completed":
+            counts["stuck_refunds_processed"] += 1
+    for nid in stuck_push_ids:
+        res = await deliver_push_notification(ctx, nid)
+        if res != "noop":
+            counts["stuck_pushes_processed"] += 1
+
     return counts
 
 

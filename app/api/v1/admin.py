@@ -612,8 +612,8 @@ async def decide_kitchen_application(
                 status_code=422,
                 detail="Cannot approve kitchen without a valid, non-expired FSSAI licence date",
             )
-        if kitchen.fssai_valid_until is None:
-            kitchen.fssai_valid_until = max(d.valid_until for d in fssai_docs if d.valid_until is not None)
+        # Bug 1 (NFR-018): Always overwrite from verified FSSAI document; never trust owner-entered dates
+        kitchen.fssai_valid_until = max(d.valid_until for d in fssai_docs if d.valid_until is not None)
         if not is_fssai_valid(kitchen.fssai_valid_until):
             raise HTTPException(
                 status_code=422,
@@ -661,7 +661,7 @@ async def list_kitchens_needing_fssai_review(
     _: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Bug 2 & NFR-018: List approved kitchens with missing, expired, or soon-expiring FSSAI dates."""
+    """NFR-018: List approved kitchens with missing, expired, or soon-expiring FSSAI dates."""
     today = ist_today()
     soon_cutoff = today + timedelta(days=expiring_within_days)
     rows = (
@@ -706,7 +706,7 @@ async def update_kitchen_fssai_compliance(
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Bug 2 & NFR-018: Audited admin update of verified FSSAI metadata after document review."""
+    """NFR-018: Audited admin update of verified FSSAI metadata after document review."""
     if not is_fssai_valid(body.fssai_valid_until):
         raise HTTPException(status_code=422, detail="fssai_valid_until must be today or a future IST date")
 

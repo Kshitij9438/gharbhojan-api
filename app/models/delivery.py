@@ -74,13 +74,19 @@ class DeliveryOffer(UUIDTimestampMixin, Base):
 class DeliveryAssignment(UUIDTimestampMixin, Base):
     __tablename__ = "delivery_assignments"
     __table_args__ = (
-        Index(
-            "uq_delivery_assignments_active_order",
-            "order_id",
-            unique=True,
-            postgresql_where=text("failed_at IS NULL"),
-        ),
-    )
+     Index(
+         "uq_delivery_assignments_active_order",
+         "order_id",
+         unique=True,
+         postgresql_where=text("failed_at IS NULL"),
+     ),
+     Index(
+         "uq_delivery_assignments_active_partner",
+         "partner_id",
+         unique=True,
+         postgresql_where=text("delivered_at IS NULL AND failed_at IS NULL"),
+     ),
+ )
 
     order_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("orders.id", ondelete="RESTRICT"), nullable=False, index=True

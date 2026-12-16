@@ -1,3 +1,5 @@
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,15 +13,16 @@ from app.core.security import (
     verify_password,
 )
 from app.models import CustomerAddress, User, UserRole
+from app.schemas.patch3 import UserProfileUpdate
 from app.schemas.slice1 import (
     AddressCreate,
     AddressOut,
+    AddressUpdate,
     LoginRequest,
     RegisterRequest,
     TokenResponse,
     UserOut,
 )
-from app.schemas.patch3 import UserProfileUpdate
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -64,6 +67,28 @@ async def me(user: User = Depends(get_current_user)):
     return user
 
 
+@router.patch("/me", response_model=UserOut)
+async def update_my_profile(
+    body: UserProfileUpdate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-006 & FR-092: Update profile details and notification preferences."""
+    updates = body.model_dump(exclude_unset=True)
+    if "email" in updates and updates["email"] is not None and updates["email"] != user.email:
+        conflict = (
+            await db.execute(select(User).where(User.email == updates["email"], User.id != user.id))
+        ).scalar_one_or_none()
+        if conflict:
+            raise HTTPException(status_code=409, detail="Email is already in use")
+
+    for field, value in updates.items():
+        setattr(user, field, value)
+    await db.commit()
+    await db.refresh(user)
+    return user
+
+
 @router.post("/addresses", response_model=AddressOut, status_code=status.HTTP_201_CREATED)
 async def add_address(
     body: AddressCreate,
@@ -86,23 +111,49 @@ async def list_addresses(
         await db.execute(select(CustomerAddress).where(CustomerAddress.user_id == user.id))
     ).scalars().all()
     return list(rows)
-@router.patch("/me", response_model=UserOut)
-async def update_my_profile(
-    body: UserProfileUpdate,
-    user: User = Depends(get_current_user),
+
+
+@router.patch("/addresses/{address_id}", response_model=AddressOut)
+async def update_address(
+    address_id: uuid.UUID,
+    body: AddressUpdate,
+    user: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-006 & FR-092: Update profile details and notification preferences."""
-    updates = body.model_dump(exclude_unset=True)
-    if "email" in updates and updates["email"] is not None and updates["email"] != user.email:
-        conflict = (
-            await db.execute(select(User).where(User.email == updates["email"], User.id != user.id))
-        ).scalar_one_or_none()
-        if conflict:
-            raise HTTPException(status_code=409, detail="Email is already in use")
+    """FR-005: Edit a saved customer delivery address."""
+    addr = (
+        await db.execute(
+            select(CustomerAddress).where(
+                CustomerAddress.id == address_id, CustomerAddress.user_id == user.id
+            )
+        )
+    ).scalar_one_or_none()
+    if not addr:
+        raise HTTPException(status_code=404, detail="Address not found")
 
-    for field, value in updates.items():
-        setattr(user, field, value)
+    for field, value in body.model_dump(exclude_unset=True).items():
+        setattr(addr, field, value)
     await db.commit()
-    await db.refresh(user)
-    return user
+    await db.refresh(addr)
+    return addr
+
+
+@router.delete("/addresses/{address_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_address(
+    address_id: uuid.UUID,
+    user: User = Depends(require_roles(UserRole.CUSTOMER)),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-005: Delete a saved customer delivery address."""
+    addr = (
+        await db.execute(
+            select(CustomerAddress).where(
+                CustomerAddress.id == address_id, CustomerAddress.user_id == user.id
+            )
+        )
+    ).scalar_one_or_none()
+    if not addr:
+        raise HTTPException(status_code=404, detail="Address not found")
+
+    await db.delete(addr)
+    await db.commit()

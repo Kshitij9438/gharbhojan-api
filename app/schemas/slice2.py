@@ -50,7 +50,29 @@ class OrderItemOut(ORMBase):
     unit_price: Decimal
     quantity: int
     is_veg: bool
+class OrderQuoteItemOut(BaseModel):
+    menu_item_id: uuid.UUID
+    item_name: str
+    unit_price: Decimal
+    quantity: int
+    line_total: Decimal
+    is_veg: bool
 
+
+class OrderQuoteOut(BaseModel):
+    kitchen_id: uuid.UUID
+    kitchen_name: str
+    order_type: OrderType
+    service_date: date
+    scheduled_slot: str | None
+    distance_km: Decimal
+    subtotal: Decimal
+    delivery_fee: Decimal
+    total_amount: Decimal
+    estimated_prep_mins: int
+    cod_eligible: bool
+    cod_ineligible_reason: str | None = None
+    items: list[OrderQuoteItemOut]
 
 class OrderEventOut(ORMBase):
     status: OrderStatus
