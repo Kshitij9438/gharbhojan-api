@@ -1,20 +1,23 @@
+from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
-from app.domain.geo import haversine_km
+from app.domain.dispatch import get_penalized_kitchen_ids
+from app.domain.geo import haversine_km, is_fssai_valid, ist_today
 from app.models import (
     Kitchen,
     KitchenApplicationStatus,
-    KitchenIncident,
-    KitchenPenaltyAction,
     Locality,
     MenuItem,
+    Order,
+    OrderStatus,
+    PlatformConfig,
 )
 from app.schemas.slice1 import KitchenPublicOut, MenuItemOut
 
@@ -30,6 +33,7 @@ async def discover_kitchens(
     veg_only: bool = False,
     max_price: Decimal | None = Query(default=None, gt=0),
     min_rating: Decimal | None = None,
+    service_date: date | None = None,
     q: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
@@ -50,19 +54,39 @@ async def discover_kitchens(
 
     rows = (await db.execute(stmt)).all()
 
-    # FR-097: Identify kitchens currently under REDUCED_VISIBILITY penalty
-    penalized_ids = set(
-        (
-            await db.execute(
-                select(KitchenIncident.kitchen_id).where(
-                    KitchenIncident.action_taken == KitchenPenaltyAction.REDUCED_VISIBILITY
-                )
-            )
-        ).scalars().all()
-    )
+    # Item 7 (NFR-018): Exclude kitchens with expired FSSAI licences
+    valid_rows = [(k, loc) for k, loc in rows if is_fssai_valid(k.fssai_valid_until)]
+    if not valid_rows:
+        return []
 
-    results: list[KitchenPublicOut] = []
-    for kitchen, locality in rows:
+    kitchens_list = [k for k, _ in valid_rows]
+    kitchen_ids = [k.id for k in kitchens_list]
+
+    # FR-017: Exclude kitchens that have already hit daily_capacity for the target IST service_date
+    target_date = service_date or ist_today()
+    order_counts_rows = (
+        await db.execute(
+            select(Order.kitchen_id, func.count(Order.id))
+            .where(
+                Order.kitchen_id.in_(kitchen_ids),
+                Order.service_date == target_date,
+                Order.status.notin_([OrderStatus.REJECTED, OrderStatus.CANCELLED]),
+            )
+            .group_by(Order.kitchen_id)
+        )
+    ).all()
+    order_counts = {kid: int(cnt) for kid, cnt in order_counts_rows}
+
+    cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
+    if cfg is None:
+        cfg = PlatformConfig(key="default")
+    penalized_ids = await get_penalized_kitchen_ids(db, kitchens_list, cfg)
+
+    ranked: list[tuple[bool, Decimal, KitchenPublicOut]] = []
+    for kitchen, locality in valid_rows:
+        if order_counts.get(kitchen.id, 0) >= kitchen.daily_capacity:
+            continue
+
         dist = haversine_km(lat, lng, float(kitchen.latitude), float(kitchen.longitude))
         if dist > float(locality.service_radius_km):
             continue
@@ -93,12 +117,11 @@ async def discover_kitchens(
         out.distance_km = dist_dec
         out.estimated_delivery_fee = fee
         out.estimated_prep_mins = est_prep
-        out.has_visibility_penalty = kitchen.id in penalized_ids
-        results.append(out)
+        ranked.append((kitchen.id in penalized_ids, dist_dec, out))
 
-    # Penalized kitchens always sort after non-penalized kitchens
-    results.sort(key=lambda k: (k.has_visibility_penalty, k.distance_km or Decimal("999")))
-    return results
+    # Item 10: Penalized kitchens sort lower internally without exposing internal penalty flag
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in ranked]
 
 
 @router.get("/kitchens/{kitchen_id}/menu", response_model=list[MenuItemOut])
@@ -116,7 +139,7 @@ async def get_kitchen_menu(
             )
         )
     ).scalar_one_or_none()
-    if not kitchen:
+    if not kitchen or not is_fssai_valid(kitchen.fssai_valid_until):
         raise HTTPException(status_code=404, detail="Kitchen not found or not available")
 
     items = (

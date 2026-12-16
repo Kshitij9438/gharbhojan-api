@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.geo import haversine_km
+from app.domain.notifications import create_notification
 from app.models import (
     AccountStatus,
     DeliveryAssignment,
@@ -16,12 +17,21 @@ from app.models import (
     KitchenIncident,
     KitchenIncidentType,
     KitchenPenaltyAction,
+    Notification,
+    NotificationCategory,
     Order,
     OrderEvent,
     OrderStatus,
     PlatformConfig,
     User,
 )
+
+
+def _incident_cutoff(kitchen: Kitchen, cfg: PlatformConfig, now: datetime) -> datetime:
+    window_start = now - timedelta(days=cfg.incident_window_days)
+    if kitchen.penalty_reset_at is not None and kitchen.penalty_reset_at > window_start:
+        return kitchen.penalty_reset_at
+    return window_start
 
 
 async def record_kitchen_incident(
@@ -32,25 +42,32 @@ async def record_kitchen_incident(
     incident_type: KitchenIncidentType,
     cfg: PlatformConfig,
 ) -> KitchenIncident:
-    """FR-097 & BR-029: First incident warns; repeated incidents escalate gradually."""
+    """FR-097 & BR-029: Rolling-window reliability tracking; resets on admin reinstatement."""
+    now = datetime.now(timezone.utc)
+    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == kitchen_id).with_for_update())).scalar_one()
+    cutoff = _incident_cutoff(kitchen, cfg, now)
+
     prior_count = (
-        await db.execute(select(func.count(KitchenIncident.id)).where(KitchenIncident.kitchen_id == kitchen_id))
+        await db.execute(
+            select(func.count(KitchenIncident.id)).where(
+                KitchenIncident.kitchen_id == kitchen_id,
+                KitchenIncident.created_at >= cutoff,
+            )
+        )
     ).scalar_one()
     total_incidents = prior_count + 1
 
-    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == kitchen_id).with_for_update())).scalar_one()
-
     if total_incidents <= cfg.kitchen_incident_warn_limit:
         action = KitchenPenaltyAction.WARNING
-        note = f"Warning issued (incident #{total_incidents}: {incident_type.value})"
+        note = f"Warning issued (incident #{total_incidents} in window: {incident_type.value})"
     elif total_incidents < cfg.kitchen_incident_suspend_limit:
         action = KitchenPenaltyAction.REDUCED_VISIBILITY
-        note = f"Search visibility reduced (incident #{total_incidents}: {incident_type.value})"
+        note = f"Search visibility reduced (incident #{total_incidents} in window: {incident_type.value})"
     else:
         action = KitchenPenaltyAction.SUSPENDED
         kitchen.is_active = False
         kitchen.is_open = False
-        note = f"Kitchen auto-suspended after {total_incidents} reliability incidents"
+        note = f"Kitchen auto-suspended after {total_incidents} reliability incidents in window"
 
     incident = KitchenIncident(
         kitchen_id=kitchen_id,
@@ -63,6 +80,29 @@ async def record_kitchen_incident(
     return incident
 
 
+async def get_penalized_kitchen_ids(
+    db: AsyncSession,
+    kitchens: list[Kitchen],
+    cfg: PlatformConfig,
+) -> set[uuid.UUID]:
+    """Return kitchens currently under an active rolling-window REDUCED_VISIBILITY penalty."""
+    if not kitchens:
+        return set()
+    now = datetime.now(timezone.utc)
+    window_start = now - timedelta(days=cfg.incident_window_days)
+    cutoffs = {k.id: _incident_cutoff(k, cfg, now) for k in kitchens}
+
+    rows = (
+        await db.execute(
+            select(KitchenIncident.kitchen_id, KitchenIncident.created_at).where(
+                KitchenIncident.kitchen_id.in_(list(cutoffs.keys())),
+                KitchenIncident.action_taken == KitchenPenaltyAction.REDUCED_VISIBILITY,
+                KitchenIncident.created_at >= window_start,
+            )
+        )
+    ).all()
+    return {kid for kid, created_at in rows if created_at >= cutoffs[kid]}
+
 async def dispatch_next_delivery_offer(
     db: AsyncSession,
     *,
@@ -70,8 +110,9 @@ async def dispatch_next_delivery_offer(
     cfg: PlatformConfig,
     arq_pool=None,
     log_escalation: bool = True,
+    out_notifications: list[Notification] | None = None,
 ) -> DeliveryOffer | None:
-    """FR-058 & FR-060: Offer assignment to nearest eligible online partner, excluding prior attempts."""
+    """FR-058, FR-060, FR-091: Offer assignment to nearest eligible online partner and notify them."""
     if order.status != OrderStatus.READY_FOR_PICKUP:
         return None
 
@@ -145,7 +186,9 @@ async def dispatch_next_delivery_offer(
     eligible.sort(key=lambda pair: pair[0])
     nearest_dist, chosen_profile = eligible[0]
     dist_dec = Decimal(str(nearest_dist)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    payout = (Decimal("35.00") + (order.distance_km * Decimal("8.00"))).quantize(
+
+    # NFR-016: Use admin-configured payout rates instead of hardcoded constants
+    payout = (cfg.delivery_base_payout + (order.distance_km * cfg.delivery_per_km_payout)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
 
@@ -170,6 +213,20 @@ async def dispatch_next_delivery_offer(
         )
     )
 
+    # FR-091: Transactional alert to delivery partner with payout and response window
+    partner_notif = await create_notification(
+        db,
+        user_id=chosen_profile.user_id,
+        category=NotificationCategory.DELIVERY,
+        title=f"New delivery offer: {order.order_code}",
+        body=f"Pickup at {kitchen.name} ({kitchen.area}). Payout ₹{payout}. Respond within {cfg.delivery_offer_seconds}s.",
+        entity_type="delivery_offer",
+        entity_id=str(offer.id),
+        is_transactional=True,
+    )
+    if out_notifications is not None:
+        out_notifications.append(partner_notif)
+
     if arq_pool is not None:
         await arq_pool.enqueue_job(
             "expire_delivery_offer",
@@ -186,6 +243,7 @@ async def dispatch_waiting_orders(
     cfg: PlatformConfig,
     arq_pool=None,
     limit: int = 20,
+    out_notifications: list[Notification] | None = None,
 ) -> int:
     """Retry dispatch for READY_FOR_PICKUP orders that currently have no active pending offer."""
     now = datetime.now(timezone.utc)
@@ -218,6 +276,7 @@ async def dispatch_waiting_orders(
             cfg=cfg,
             arq_pool=arq_pool,
             log_escalation=False,
+            out_notifications=out_notifications,
         )
         if offer is not None:
             dispatched += 1

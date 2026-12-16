@@ -89,6 +89,9 @@ class PlatformConfig(UUIDTimestampMixin, Base):
     cod_suspension_days: Mapped[int] = mapped_column(
         Integer, default=14, server_default="14", nullable=False
     )
+    incident_window_days: Mapped[int] = mapped_column(
+        Integer, default=30, server_default="30", nullable=False
+    )
 
 
 class Order(UUIDTimestampMixin, Base):
@@ -188,7 +191,7 @@ class Payment(UUIDTimestampMixin, Base):
     __tablename__ = "payments"
     __table_args__ = (
         CheckConstraint(
-            "(order_id IS NOT NULL) <> (subscription_id IS NOT NULL)",
+            "((order_id IS NOT NULL)::int + (subscription_id IS NOT NULL)::int + (fulfilment_id IS NOT NULL)::int) = 1",
             name="ck_payment_exactly_one_target",
         ),
     )
@@ -199,6 +202,12 @@ class Payment(UUIDTimestampMixin, Base):
     subscription_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("customer_subscriptions.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    fulfilment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("subscription_fulfilments.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
     )
@@ -213,7 +222,7 @@ class Refund(UUIDTimestampMixin, Base):
     __tablename__ = "refunds"
     __table_args__ = (
         CheckConstraint(
-            "(order_id IS NOT NULL) <> (subscription_id IS NOT NULL)",
+            "((order_id IS NOT NULL)::int + (subscription_id IS NOT NULL)::int + (fulfilment_id IS NOT NULL)::int) = 1",
             name="ck_refund_exactly_one_target",
         ),
     )
@@ -224,6 +233,12 @@ class Refund(UUIDTimestampMixin, Base):
     subscription_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("customer_subscriptions.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    fulfilment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("subscription_fulfilments.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
     )

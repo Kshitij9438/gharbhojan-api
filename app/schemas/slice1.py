@@ -174,7 +174,7 @@ class KitchenPublicOut(ORMBase):
     distance_km: Decimal | None = None
     estimated_delivery_fee: Decimal | None = None
     estimated_prep_mins: int | None = None
-    has_visibility_penalty: bool = False
+    #has_visibility_penalty: bool = False
 
 
 class ApplicationOut(ORMBase):

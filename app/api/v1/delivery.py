@@ -19,6 +19,7 @@ from app.models import (
     Kitchen,
     KitchenLedgerEntry,
     LedgerEntryType,
+    Notification,
     NotificationCategory,
     Order,
     OrderEvent,
@@ -67,11 +68,18 @@ async def set_availability(
     await db.flush()
 
     dispatched = 0
+    notifs: list[Notification] = []
     if profile.is_online:
         cfg = await _get_config(db)
-        dispatched = await dispatch_waiting_orders(db, cfg=cfg, arq_pool=request.app.state.arq)
+        dispatched = await dispatch_waiting_orders(
+            db,
+            cfg=cfg,
+            arq_pool=request.app.state.arq,
+            out_notifications=notifs,
+        )
 
     await db.commit()
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
     return {"is_online": profile.is_online, "dispatched_orders": dispatched}
 
 
@@ -181,6 +189,7 @@ async def accept_offer(
         body=f"{partner.full_name} is heading to the kitchen to pick up your meal.",
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.commit()
     await enqueue_push_deliveries(request.app.state.arq, [notif])
@@ -210,8 +219,16 @@ async def reject_offer(
     order = (await db.execute(select(Order).where(Order.id == offer.order_id).with_for_update())).scalar_one()
     cfg = await _get_config(db)
 
-    await dispatch_next_delivery_offer(db, order=order, cfg=cfg, arq_pool=request.app.state.arq)
+    notifs: list[Notification] = []
+    await dispatch_next_delivery_offer(
+        db,
+        order=order,
+        cfg=cfg,
+        arq_pool=request.app.state.arq,
+        out_notifications=notifs,
+    )
     await db.commit()
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
     return {"status": "rejected_and_requeued"}
 
 
@@ -256,6 +273,7 @@ async def mark_picked_up(
         body=f"{partner.full_name} has picked up your meal and is on the way.",
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.commit()
     await enqueue_push_deliveries(request.app.state.arq, [notif])
@@ -329,15 +347,22 @@ async def mark_delivered(
         body="Your meal has been delivered. Enjoy your meal!",
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.flush()
 
+    notifs: list[Notification] = [notif]
     if profile.is_online:
         cfg = await _get_config(db)
-        await dispatch_waiting_orders(db, cfg=cfg, arq_pool=request.app.state.arq)
+        await dispatch_waiting_orders(
+            db,
+            cfg=cfg,
+            arq_pool=request.app.state.arq,
+            out_notifications=notifs,
+        )
 
     await db.commit()
-    await enqueue_push_deliveries(request.app.state.arq, [notif])
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
     return {"order_id": str(order.id), "status": order.status.value}
 
 
@@ -387,18 +412,25 @@ async def report_undeliverable(
         body=f"Order marked undeliverable: {body.reason}. Support will review and update you.",
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.flush()
 
+    notifs: list[Notification] = [notif]
     profile = (
         await db.execute(select(DeliveryPartnerProfile).where(DeliveryPartnerProfile.user_id == partner.id))
     ).scalar_one_or_none()
     if profile and profile.is_online:
         cfg = await _get_config(db)
-        await dispatch_waiting_orders(db, cfg=cfg, arq_pool=request.app.state.arq)
+        await dispatch_waiting_orders(
+            db,
+            cfg=cfg,
+            arq_pool=request.app.state.arq,
+            out_notifications=notifs,
+        )
 
     await db.commit()
-    await enqueue_push_deliveries(request.app.state.arq, [notif])
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
     return {"order_id": str(order.id), "status": order.status.value}
 
 

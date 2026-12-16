@@ -10,6 +10,7 @@ from app.models import (
     FoodCategory,
     NotificationCategory,
     UserRole,
+    NotificationDeliveryStatus,
 )
 from app.schemas.slice4 import TicketOut
 
@@ -40,6 +41,7 @@ class PlatformConfigOut(ORMBase):
     delivery_per_km_payout: Decimal
     kitchen_incident_warn_limit: int
     kitchen_incident_suspend_limit: int
+    incident_window_days: int
 
 
 class PlatformConfigUpdate(BaseModel):
@@ -56,6 +58,7 @@ class PlatformConfigUpdate(BaseModel):
     kitchen_incident_warn_limit: int | None = Field(default=None, ge=1, le=10)
     kitchen_incident_suspend_limit: int | None = Field(default=None, ge=2, le=20)
     reason: str = Field(min_length=3, max_length=300)
+    incident_window_days: int | None = Field(default=None, ge=1, le=365)
 
 
 class LocalityUpdate(BaseModel):
@@ -131,20 +134,6 @@ class LedgerAdjustmentRequest(BaseModel):
     description: str = Field(min_length=3, max_length=250)
 
 
-# --- Notifications (FR-090 to FR-093) ---
-class NotificationOut(ORMBase):
-    id: uuid.UUID
-    category: NotificationCategory
-    title: str
-    body: str
-    entity_type: str | None
-    entity_id: str | None
-    push_eligible: bool
-    push_delivered_at: datetime | None
-    is_read: bool
-    read_at: datetime | None
-    created_at: datetime
-
 
 # --- Support Ticket Notes & Search (FR-077, FR-078) ---
 class TicketNoteCreate(BaseModel):
@@ -163,3 +152,37 @@ class TicketNoteOut(ORMBase):
 
 class TicketDetailOut(TicketOut):
     notes: list[TicketNoteOut]
+
+class DeviceTokenCreate(BaseModel):
+    platform: str = Field(pattern="^(android|ios|web)$")
+    token: str = Field(min_length=8, max_length=255)
+
+
+class DeviceTokenOut(ORMBase):
+    id: uuid.UUID
+    platform: str
+    token: str
+    is_active: bool
+    created_at: datetime
+
+
+class NotificationOut(ORMBase):
+    id: uuid.UUID
+    category: NotificationCategory
+    is_transactional: bool
+    title: str
+    body: str
+    entity_type: str | None
+    entity_id: str | None
+    push_eligible: bool
+    delivery_status: NotificationDeliveryStatus
+    provider_reference: str | None
+    failure_reason: str | None
+    push_delivered_at: datetime | None
+    is_read: bool
+    read_at: datetime | None
+    created_at: datetime
+
+class ForceCancelOrderRequest(BaseModel):
+    reason: str = Field(min_length=4, max_length=500)
+    issue_refund: bool = True

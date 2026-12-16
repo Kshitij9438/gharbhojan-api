@@ -26,7 +26,7 @@ def upgrade() -> None:
                existing_type=sa.UUID(),
                nullable=True)
     op.create_index(op.f('ix_payments_subscription_id'), 'payments', ['subscription_id'], unique=False)
-    op.create_foreign_key(None, 'payments', 'customer_subscriptions', ['subscription_id'], ['id'], ondelete='RESTRICT')
+    op.create_foreign_key('payments_subscription_id_fkey', 'payments', 'customer_subscriptions', ['subscription_id'], ['id'], ondelete='RESTRICT')
     op.add_column('refunds', sa.Column('subscription_id', sa.UUID(), nullable=True))
     op.add_column('refunds', sa.Column('processed_at', sa.DateTime(timezone=True), nullable=True))
     op.add_column('refunds', sa.Column('failure_detail', sa.Text(), nullable=True))
@@ -34,7 +34,7 @@ def upgrade() -> None:
                existing_type=sa.UUID(),
                nullable=True)
     op.create_index(op.f('ix_refunds_subscription_id'), 'refunds', ['subscription_id'], unique=False)
-    op.create_foreign_key(None, 'refunds', 'customer_subscriptions', ['subscription_id'], ['id'], ondelete='RESTRICT')
+    op.create_foreign_key('refunds_subscription_id_fkey', 'refunds', 'customer_subscriptions', ['subscription_id'], ['id'], ondelete='RESTRICT')
     # ### end Alembic commands ###
 
 
@@ -44,7 +44,7 @@ def downgrade() -> None:
     # WARNING: constraint name is None; this directive will fail as
     # rendered.  Add a name, or use a naming convention; see
     # https://alembic.sqlalchemy.org/en/latest/naming.html
-    op.drop_constraint(None, 'refunds', type_='foreignkey')
+    op.drop_constraint('refunds_subscription_id_fkey', 'refunds', type_='foreignkey')
     op.drop_index(op.f('ix_refunds_subscription_id'), table_name='refunds')
     op.alter_column('refunds', 'order_id',
                existing_type=sa.UUID(),
@@ -55,7 +55,7 @@ def downgrade() -> None:
     # WARNING: constraint name is None; this directive will fail as
     # rendered.  Add a name, or use a naming convention; see
     # https://alembic.sqlalchemy.org/en/latest/naming.html
-    op.drop_constraint(None, 'payments', type_='foreignkey')
+    op.drop_constraint('payments_subscription_id_fkey', 'payments', type_='foreignkey')
     op.drop_index(op.f('ix_payments_subscription_id'), table_name='payments')
     op.alter_column('payments', 'order_id',
                existing_type=sa.UUID(),

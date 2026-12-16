@@ -3,7 +3,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Notification, NotificationCategory, User
+from app.models import Notification, NotificationCategory, NotificationDeliveryStatus, User
 
 
 async def create_notification(
@@ -15,21 +15,29 @@ async def create_notification(
     body: str,
     entity_type: str | None = None,
     entity_id: str | None = None,
+    is_transactional: bool = True,
 ) -> Notification:
-    """Persist in-app notification and evaluate push preference (FR-092)."""
-    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
-    push_eligible = bool(user and user.notifications_enabled)
-    if category == NotificationCategory.SUBSCRIPTION and user and not user.subscription_reminders:
-        push_eligible = False
+    """FR-092: Optional preferences never suppress transactional alerts."""
+    if is_transactional:
+        push_eligible = True
+    else:
+        user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+        push_eligible = bool(user and user.notifications_enabled)
+        if category == NotificationCategory.SUBSCRIPTION and user and not user.subscription_reminders:
+            push_eligible = False
 
     notif = Notification(
         user_id=user_id,
         category=category,
+        is_transactional=is_transactional,
         title=title,
         body=body,
         entity_type=entity_type,
         entity_id=entity_id,
         push_eligible=push_eligible,
+        delivery_status=(
+            NotificationDeliveryStatus.QUEUED if push_eligible else NotificationDeliveryStatus.SKIPPED
+        ),
     )
     db.add(notif)
     await db.flush()

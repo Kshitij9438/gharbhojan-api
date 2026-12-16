@@ -5,6 +5,8 @@ import hashlib
 import hmac
 import json
 
+from alembic import command
+from alembic.config import Config
 import httpx
 import pytest
 from sqlalchemy import text
@@ -27,6 +29,7 @@ from app.models import (
     MenuItem,
     PlatformConfig,
     User,
+    UserDeviceToken,
     UserRole,
 )
 from app.workers import tasks as worker_tasks
@@ -82,6 +85,12 @@ def sign_upi_webhook(payload: dict, *, secret: str | None = None) -> tuple[bytes
     return raw, {"Content-Type": "application/json", "X-Webhook-Signature": sig}
 
 
+def _run_alembic_upgrade(connection) -> None:
+    alembic_cfg = Config("alembic.ini")
+    alembic_cfg.attributes["connection"] = connection
+    command.upgrade(alembic_cfg, "head")
+
+
 @pytest.fixture(scope="session", autouse=True)
 async def prepare_test_database():
     admin_engine = create_async_engine(ADMIN_DB_URL, isolation_level="AUTOCOMMIT", poolclass=NullPool)
@@ -94,8 +103,9 @@ async def prepare_test_database():
     await admin_engine.dispose()
 
     async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-        await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(text("DROP SCHEMA public CASCADE"))
+        await conn.execute(text("CREATE SCHEMA public"))
+        await conn.run_sync(_run_alembic_upgrade)
     yield
     await test_engine.dispose()
 
@@ -254,6 +264,17 @@ async def seed_base(db_session: AsyncSession) -> dict:
         prep_time_mins=20,
     )
     db_session.add_all([app_rec, item])
+
+    for u in (admin, support, customer, owner, partner):
+        db_session.add(
+            UserDeviceToken(
+                user_id=u.id,
+                platform="android",
+                token=f"DEV_TOKEN_{u.phone}",
+                is_active=True,
+            )
+        )
+
     await db_session.commit()
 
     def auth_hdr(u: User) -> dict[str, str]:

@@ -52,7 +52,14 @@ class VerificationDocOut(ORMBase):
     metadata_category: str | None
     valid_until: date | None
     verification_status: DocumentVerificationStatus
+class VerificationDocSummaryOut(ORMBase):
+    """FR-012: Redacted metadata for queue views; file_key/document_number require audited access."""
 
+    id: uuid.UUID
+    doc_type: DocumentType
+    metadata_category: str | None
+    valid_until: date | None
+    verification_status: DocumentVerificationStatus
 
 class KitchenMeOut(BaseModel):
     kitchen: KitchenOwnerProfileOut | None
@@ -111,7 +118,7 @@ class AdminKitchenApplicationItemOut(BaseModel):
     submitted_at: datetime | None
     review_note: str | None
     decided_at: datetime | None
-    documents: list[VerificationDocOut]
+    documents: list[VerificationDocSummaryOut]
 
 
 class AuditLogOut(ORMBase):

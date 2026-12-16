@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import uuid
 
@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import hash_password, require_roles
+from app.domain.geo import is_fssai_valid
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
     AccountStatus,
@@ -34,7 +35,12 @@ from app.models import (
     UserRole,
     VerificationDocument,
 )
-from app.schemas.bridges import AdminKitchenApplicationItemOut, AuditLogOut, VerificationDocOut
+from app.schemas.bridges import (
+    AdminKitchenApplicationItemOut,
+    AuditLogOut,
+    VerificationDocOut,
+    VerificationDocSummaryOut,
+)
 from app.schemas.patch3 import (
     AdminDashboardOut,
     AdminUserCreateRequest,
@@ -86,56 +92,61 @@ async def _get_or_create_config(db: AsyncSession) -> PlatformConfig:
     return cfg
 
 
-# --- Operational Dashboard (FR-079) ---
+# --- Operational Dashboard with Date & Locality Filters (FR-079) ---
 @router.get("/dashboard", response_model=AdminDashboardOut)
 async def get_dashboard(
+    locality_id: uuid.UUID | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
     _: User = Depends(require_roles(UserRole.ADMIN, UserRole.SUPPORT)),
     db: AsyncSession = Depends(get_db),
 ):
-    order_counts = (
-        await db.execute(select(Order.status, func.count(Order.id)).group_by(Order.status))
-    ).all()
-    pending_apps = (
-        await db.execute(
-            select(func.count(KitchenApplication.id)).where(
-                KitchenApplication.status.in_(
-                    [KitchenApplicationStatus.SUBMITTED, KitchenApplicationStatus.UNDER_REVIEW]
-                )
-            )
+    orders_stmt = select(Order.status, func.count(Order.id)).group_by(Order.status)
+    apps_stmt = select(func.count(KitchenApplication.id)).where(
+        KitchenApplication.status.in_(
+            [KitchenApplicationStatus.SUBMITTED, KitchenApplicationStatus.UNDER_REVIEW]
         )
-    ).scalar_one()
-    active_kitchens = (
-        await db.execute(
-            select(func.count(Kitchen.id)).where(
-                Kitchen.application_status == KitchenApplicationStatus.APPROVED,
-                Kitchen.is_active.is_(True),
-            )
+    )
+    kitchens_stmt = select(func.count(Kitchen.id)).where(
+        Kitchen.application_status == KitchenApplicationStatus.APPROVED,
+        Kitchen.is_active.is_(True),
+    )
+    ledger_stmt = select(func.coalesce(func.sum(KitchenLedgerEntry.net_amount), 0)).where(
+        KitchenLedgerEntry.payout_status == PayoutStatus.PENDING
+    )
+    tickets_stmt = select(func.count(SupportTicket.id)).where(
+        SupportTicket.status.in_([TicketStatus.OPEN, TicketStatus.IN_REVIEW])
+    )
+    refunds_stmt = select(func.count(Refund.id)).where(Refund.status == RefundStatus.INITIATED)
+
+    if locality_id is not None:
+        orders_stmt = orders_stmt.join(Kitchen, Order.kitchen_id == Kitchen.id).where(
+            Kitchen.locality_id == locality_id
         )
-    ).scalar_one()
+        apps_stmt = apps_stmt.join(Kitchen, KitchenApplication.kitchen_id == Kitchen.id).where(
+            Kitchen.locality_id == locality_id
+        )
+        kitchens_stmt = kitchens_stmt.where(Kitchen.locality_id == locality_id)
+        ledger_stmt = ledger_stmt.join(Kitchen, KitchenLedgerEntry.kitchen_id == Kitchen.id).where(
+            Kitchen.locality_id == locality_id
+        )
+
+    if date_from is not None:
+        orders_stmt = orders_stmt.where(Order.service_date >= date_from)
+    if date_to is not None:
+        orders_stmt = orders_stmt.where(Order.service_date <= date_to)
+
+    order_counts = (await db.execute(orders_stmt)).all()
+    pending_apps = (await db.execute(apps_stmt)).scalar_one()
+    active_kitchens = (await db.execute(kitchens_stmt)).scalar_one()
     online_partners = (
         await db.execute(
             select(func.count(DeliveryPartnerProfile.id)).where(DeliveryPartnerProfile.is_online.is_(True))
         )
     ).scalar_one()
-    open_tickets = (
-        await db.execute(
-            select(func.count(SupportTicket.id)).where(
-                SupportTicket.status.in_([TicketStatus.OPEN, TicketStatus.IN_REVIEW])
-            )
-        )
-    ).scalar_one()
-    pending_refunds = (
-        await db.execute(
-            select(func.count(Refund.id)).where(Refund.status == RefundStatus.INITIATED)
-        )
-    ).scalar_one()
-    pending_payable = (
-        await db.execute(
-            select(func.coalesce(func.sum(KitchenLedgerEntry.net_amount), 0)).where(
-                KitchenLedgerEntry.payout_status == PayoutStatus.PENDING
-            )
-        )
-    ).scalar_one()
+    open_tickets = (await db.execute(tickets_stmt)).scalar_one()
+    pending_refunds = (await db.execute(refunds_stmt)).scalar_one()
+    pending_payable = (await db.execute(ledger_stmt)).scalar_one()
 
     return AdminDashboardOut(
         orders_by_status={status_val.value: int(cnt) for status_val, cnt in order_counts},
@@ -263,7 +274,7 @@ async def list_localities(
     return list(rows)
 
 
-# --- User Provisioning & Account Moderation (FR-003, FR-083) ---
+# --- User Provisioning & Account Moderation with Cascade (FR-003, FR-083) ---
 @router.post("/users", response_model=UserOut, status_code=status.HTTP_201_CREATED)
 async def provision_user(
     body: AdminUserCreateRequest,
@@ -345,7 +356,7 @@ async def update_user_status(
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-083: Suspend, deactivate, or reactivate user accounts."""
+    """FR-083 (Item 9): Suspend/deactivate user and cascade to partner availability or owned kitchen."""
     if user_id == admin.id and body.status != AccountStatus.ACTIVE:
         raise HTTPException(status_code=400, detail="Admin cannot suspend or deactivate their own account")
 
@@ -355,6 +366,7 @@ async def update_user_status(
 
     old_status = target.status
     target.status = body.status
+    audit_details: dict[str, str] = {"old_status": old_status.value, "new_status": body.status.value}
 
     if target.role == UserRole.DELIVERY and body.status != AccountStatus.ACTIVE:
         profile = (
@@ -363,6 +375,15 @@ async def update_user_status(
         if profile:
             profile.is_online = False
 
+    if target.role == UserRole.KITCHEN and body.status != AccountStatus.ACTIVE:
+        kitchen = (
+            await db.execute(select(Kitchen).where(Kitchen.owner_id == target.id).with_for_update())
+        ).scalar_one_or_none()
+        if kitchen:
+            kitchen.is_active = False
+            kitchen.is_open = False
+            audit_details["cascaded_kitchen_id"] = str(kitchen.id)
+
     record_audit(
         db,
         actor=admin,
@@ -370,21 +391,21 @@ async def update_user_status(
         target_type="user",
         target_id=str(target.id),
         reason=body.reason,
-        details={"old_status": old_status.value, "new_status": body.status.value},
+        details=audit_details,
     )
     await db.commit()
     await db.refresh(target)
     return target
 
 
-# --- Kitchen Onboarding & Document Verification (FR-012) ---
+# --- Kitchen Onboarding & Document Verification (FR-012, NFR-018) ---
 @router.get("/kitchen-applications/{application_id}/documents", response_model=list[VerificationDocOut])
 async def view_application_documents(
     application_id: uuid.UUID,
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-012: Audited access to restricted verification documents."""
+    """FR-012: Sole admin endpoint exposing file_key & document_number, with mandatory audit log."""
     app_rec = (
         await db.execute(
             select(KitchenApplication)
@@ -467,7 +488,12 @@ async def decide_kitchen_application(
             detail=f"Cannot transition application from '{app_record.status.value}' to '{body.status.value}'",
         )
 
+    kitchen = (
+        await db.execute(select(Kitchen).where(Kitchen.id == app_record.kitchen_id).with_for_update())
+    ).scalar_one()
+
     if body.status == KitchenApplicationStatus.APPROVED:
+        # Item 7: ALL 4 mandatory documents must be explicitly VERIFIED
         docs = (
             await db.execute(
                 select(VerificationDocument).where(
@@ -475,19 +501,32 @@ async def decide_kitchen_application(
                 )
             )
         ).scalars().all()
-        valid_doc_types = {
-            d.doc_type for d in docs if d.verification_status != DocumentVerificationStatus.REJECTED
+        verified_doc_types = {
+            d.doc_type for d in docs if d.verification_status == DocumentVerificationStatus.VERIFIED
         }
-        missing = REQUIRED_DOCS - valid_doc_types
-        if missing:
+        missing_or_unverified = REQUIRED_DOCS - verified_doc_types
+        if missing_or_unverified:
             raise HTTPException(
                 status_code=422,
-                detail=f"Cannot approve application with missing or rejected documents: {sorted(d.value for d in missing)}",
+                detail=(
+                    "Cannot approve application until all mandatory documents are verified: "
+                    f"{sorted(d.value for d in missing_or_unverified)}"
+                ),
             )
 
-    kitchen = (
-        await db.execute(select(Kitchen).where(Kitchen.id == app_record.kitchen_id).with_for_update())
-    ).scalar_one()
+        # Item 7 (NFR-018): Reject approval if FSSAI validity date is expired
+        fssai_docs = [
+            d for d in docs
+            if d.doc_type == DocumentType.FSSAI_LICENCE
+            and d.verification_status == DocumentVerificationStatus.VERIFIED
+        ]
+        if not is_fssai_valid(kitchen.fssai_valid_until) or any(
+            not is_fssai_valid(d.valid_until) for d in fssai_docs
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Cannot approve kitchen with an expired FSSAI registration/licence",
+            )
 
     app_record.status = body.status
     app_record.review_note = body.reason
@@ -516,6 +555,7 @@ async def decide_kitchen_application(
         body=body.reason,
         entity_type="kitchen_application",
         entity_id=str(app_record.id),
+        is_transactional=True,
     )
     await db.commit()
     await enqueue_push_deliveries(request.app.state.arq, [notif])
@@ -537,11 +577,25 @@ async def suspend_or_reinstate_kitchen(
     if not kitchen:
         raise HTTPException(status_code=404, detail="Kitchen not found")
 
-    if is_active and kitchen.application_status != KitchenApplicationStatus.APPROVED:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Cannot activate kitchen with application status '{kitchen.application_status.value}'",
-        )
+    if is_active:
+        if kitchen.application_status != KitchenApplicationStatus.APPROVED:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot activate kitchen with application status '{kitchen.application_status.value}'",
+            )
+        owner = (await db.execute(select(User).where(User.id == kitchen.owner_id))).scalar_one()
+        if owner.status != AccountStatus.ACTIVE:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot reinstate kitchen while owner account is '{owner.status.value}'",
+            )
+        if not is_fssai_valid(kitchen.fssai_valid_until):
+            raise HTTPException(
+                status_code=422,
+                detail="Cannot reinstate kitchen with an expired FSSAI licence",
+            )
+        # Item 10: Reset reliability penalty window on admin reinstatement
+        kitchen.penalty_reset_at = datetime.now(timezone.utc)
 
     kitchen.is_active = is_active
     if not is_active:
@@ -592,7 +646,8 @@ async def list_kitchen_applications(
             submitted_at=app_rec.submitted_at,
             review_note=app_rec.review_note,
             decided_at=app_rec.decided_at,
-            documents=[VerificationDocOut.model_validate(d) for d in app_rec.documents],
+            # Item 8 (FR-012): Summary only; no file_key or document_number leaked here
+            documents=[VerificationDocSummaryOut.model_validate(d) for d in app_rec.documents],
         )
         for app_rec, kitchen, owner in rows
     ]

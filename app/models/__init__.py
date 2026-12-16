@@ -56,6 +56,8 @@ from app.models.operations import (
 from app.models.notifications import (
     Notification, 
     NotificationCategory,
+    NotificationDeliveryStatus,
+    UserDeviceToken
 )
 __all__ = [
     "AccountStatus",
@@ -110,4 +112,6 @@ __all__ = [
     "SupportTicketNote",
     "Notification", 
     "NotificationCategory",
+    "NotificationDeliveryStatus",
+    "UserDeviceToken"
 ]

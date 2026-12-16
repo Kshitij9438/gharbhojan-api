@@ -14,9 +14,11 @@ from app.core.database import get_db
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
     CustomerSubscription,
+    FulfilmentStatus,
     Kitchen,
     KitchenLedgerEntry,
     LedgerEntryType,
+    Notification,
     NotificationCategory,
     Order,
     OrderEvent,
@@ -26,6 +28,7 @@ from app.models import (
     PayoutStatus,
     PlatformConfig,
     Refund,
+    SubscriptionFulfilment,
     SubscriptionStatus,
 )
 from app.schemas.slice2 import UpiWebhookPayload
@@ -90,7 +93,7 @@ async def upi_payment_webhook(
 
     now = datetime.now(timezone.utc)
     refund_to_process_id: str | None = None
-    notifs = []
+    notifs: list[Notification] = []
 
     # --- Branch 1: Order Payment ---
     if payment.order_id is not None:
@@ -99,6 +102,24 @@ async def upi_payment_webhook(
         ).scalar_one()
 
         if body.status == "succeeded":
+            window_expired = bool(
+                order.status == OrderStatus.PAYMENT_PENDING
+                and order.payment_deadline_at is not None
+                and now > order.payment_deadline_at
+            )
+            if window_expired:
+                order.status = OrderStatus.CANCELLED
+                order.payment_status = PaymentStatus.EXPIRED
+                order.failure_reason = "Auto-cancelled: 5-minute payment window expired"
+                db.add(
+                    OrderEvent(
+                        order_id=order.id,
+                        status=OrderStatus.CANCELLED,
+                        actor_role="system",
+                        note=order.failure_reason,
+                    )
+                )
+
             if order.status != OrderStatus.PAYMENT_PENDING:
                 payment.status = PaymentStatus.PAID
                 payment.verified_at = now
@@ -154,6 +175,7 @@ async def upi_payment_webhook(
                     body=f"UPI payment of ₹{payment.amount} verified. Kitchen can now begin preparation.",
                     entity_type="order",
                     entity_id=str(order.id),
+                    is_transactional=True,
                 )
             )
             notifs.append(
@@ -165,6 +187,7 @@ async def upi_payment_webhook(
                     body="UPI payment confirmed. You may begin preparing the meal.",
                     entity_type="order",
                     entity_id=str(order.id),
+                    is_transactional=True,
                 )
             )
         else:
@@ -188,98 +211,211 @@ async def upi_payment_webhook(
                     body="Please retry payment or select COD before your payment window expires.",
                     entity_type="order",
                     entity_id=str(order.id),
+                    is_transactional=True,
                 )
             )
 
         await db.commit()
         await enqueue_push_deliveries(request.app.state.arq, notifs)
-        return {"status": "processed", "order_status": order.status.value, "payment_status": payment.status.value}
+        return {
+            "status": "processed",
+            "order_status": order.status.value,
+            "payment_status": payment.status.value,
+        }
 
     # --- Branch 2: Subscription Full-Plan Payment ---
-    sub = (
-        await db.execute(
-            select(CustomerSubscription)
-            .where(CustomerSubscription.id == payment.subscription_id)
-            .with_for_update()
-        )
-    ).scalar_one()
+    if payment.subscription_id is not None:
+        sub = (
+            await db.execute(
+                select(CustomerSubscription)
+                .where(CustomerSubscription.id == payment.subscription_id)
+                .with_for_update()
+            )
+        ).scalar_one()
 
-    if body.status == "succeeded":
-        if sub.status != SubscriptionStatus.PENDING_PAYMENT:
+        if body.status == "succeeded":
+            sub_window_expired = bool(
+                sub.status == SubscriptionStatus.PENDING_PAYMENT
+                and sub.payment_deadline_at is not None
+                and now > sub.payment_deadline_at
+            )
+            if sub_window_expired:
+                sub.status = SubscriptionStatus.EXPIRED
+                fulfilments = (
+                    await db.execute(
+                        select(SubscriptionFulfilment).where(SubscriptionFulfilment.subscription_id == sub.id)
+                    )
+                ).scalars().all()
+                for f in fulfilments:
+                    if f.status == FulfilmentStatus.SCHEDULED:
+                        f.status = FulfilmentStatus.CANCELLED
+
+            if sub.status != SubscriptionStatus.PENDING_PAYMENT:
+                payment.status = PaymentStatus.PAID
+                payment.verified_at = now
+                existing_refund = (
+                    await db.execute(select(Refund).where(Refund.payment_id == payment.id))
+                ).scalar_one_or_none()
+                if not existing_refund:
+                    refund = Refund(
+                        subscription_id=sub.id,
+                        payment_id=payment.id,
+                        amount=payment.amount,
+                        reason=f"Auto-refund: late UPI payment for subscription in state '{sub.status.value}'",
+                    )
+                    db.add(refund)
+                    await db.flush()
+                    refund_to_process_id = str(refund.id)
+                await db.commit()
+                if refund_to_process_id:
+                    await request.app.state.arq.enqueue_job("process_refund", refund_to_process_id)
+                return {
+                    "status": "late_subscription_payment_refund_initiated",
+                    "subscription_status": sub.status.value,
+                    "refund_id": refund_to_process_id,
+                }
+
             payment.status = PaymentStatus.PAID
             payment.verified_at = now
-            existing_refund = (
-                await db.execute(select(Refund).where(Refund.payment_id == payment.id))
-            ).scalar_one_or_none()
-            if not existing_refund:
-                refund = Refund(
+            sub.status = SubscriptionStatus.ACTIVE
+
+            cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
+            rate = cfg.commission_rate if cfg else Decimal("0.1200")
+            commission = (sub.price_snapshot * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            net = (sub.price_snapshot - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            db.add(
+                KitchenLedgerEntry(
+                    kitchen_id=sub.kitchen_id,
                     subscription_id=sub.id,
-                    payment_id=payment.id,
-                    amount=payment.amount,
-                    reason=f"Auto-refund: late UPI payment for subscription in state '{sub.status.value}'",
+                    entry_type=LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
+                    description=f"Customer meal plan subscription — {sub.plan_title_snapshot}",
+                    gross_amount=sub.price_snapshot,
+                    commission_amount=commission,
+                    adjustment_amount=Decimal("0.00"),
+                    net_amount=net,
+                    payout_status=PayoutStatus.PENDING,
                 )
-                db.add(refund)
-                await db.flush()
-                refund_to_process_id = str(refund.id)
-            await db.commit()
-            if refund_to_process_id:
-                await request.app.state.arq.enqueue_job("process_refund", refund_to_process_id)
-            return {
-                "status": "late_subscription_payment_refund_initiated",
-                "subscription_status": sub.status.value,
-                "refund_id": refund_to_process_id,
-            }
-
-        payment.status = PaymentStatus.PAID
-        payment.verified_at = now
-        sub.status = SubscriptionStatus.ACTIVE
-
-        cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
-        rate = cfg.commission_rate if cfg else Decimal("0.1200")
-        commission = (sub.price_snapshot * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        net = (sub.price_snapshot - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        db.add(
-            KitchenLedgerEntry(
-                kitchen_id=sub.kitchen_id,
-                subscription_id=sub.id,
-                entry_type=LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
-                description=f"Customer meal plan subscription — {sub.plan_title_snapshot}",
-                gross_amount=sub.price_snapshot,
-                commission_amount=commission,
-                adjustment_amount=Decimal("0.00"),
-                net_amount=net,
-                payout_status=PayoutStatus.PENDING,
             )
-        )
-        notifs.append(
-            await create_notification(
-                db,
-                user_id=sub.customer_id,
-                category=NotificationCategory.SUBSCRIPTION,
-                title=f"Subscription active: {sub.plan_title_snapshot}",
-                body=f"Payment of ₹{payment.amount} verified. Meals begin on {sub.start_date.isoformat()}.",
-                entity_type="subscription",
-                entity_id=str(sub.id),
+            notifs.append(
+                await create_notification(
+                    db,
+                    user_id=sub.customer_id,
+                    category=NotificationCategory.SUBSCRIPTION,
+                    title=f"Subscription active: {sub.plan_title_snapshot}",
+                    body=f"Payment of ₹{payment.amount} verified. Meals begin on {sub.start_date.isoformat()}.",
+                    entity_type="subscription",
+                    entity_id=str(sub.id),
+                    is_transactional=True,
+                )
             )
-        )
-    else:
-        payment.status = PaymentStatus.FAILED
-        notifs.append(
-            await create_notification(
-                db,
-                user_id=sub.customer_id,
-                category=NotificationCategory.SUBSCRIPTION,
-                title=f"Subscription payment failed: {sub.plan_title_snapshot}",
-                body="Your UPI payment failed. Please try subscribing again.",
-                entity_type="subscription",
-                entity_id=str(sub.id),
+        else:
+            payment.status = PaymentStatus.FAILED
+            notifs.append(
+                await create_notification(
+                    db,
+                    user_id=sub.customer_id,
+                    category=NotificationCategory.SUBSCRIPTION,
+                    title=f"Subscription payment failed: {sub.plan_title_snapshot}",
+                    body="Your UPI payment failed. Please retry before your payment window expires.",
+                    entity_type="subscription",
+                    entity_id=str(sub.id),
+                    is_transactional=True,
+                )
             )
-        )
 
-    await db.commit()
-    await enqueue_push_deliveries(request.app.state.arq, notifs)
-    return {
-        "status": "processed",
-        "subscription_status": sub.status.value,
-        "payment_status": payment.status.value,
-    }
+        await db.commit()
+        await enqueue_push_deliveries(request.app.state.arq, notifs)
+        return {
+            "status": "processed",
+            "subscription_status": sub.status.value,
+            "payment_status": payment.status.value,
+        }
+
+    # --- Branch 3: Per-Meal Subscription Fulfilment Payment (FR-053) ---
+    if payment.fulfilment_id is not None:
+        fulfilment = (
+            await db.execute(
+                select(SubscriptionFulfilment)
+                .where(SubscriptionFulfilment.id == payment.fulfilment_id)
+                .with_for_update()
+            )
+        ).scalar_one()
+        sub = (
+            await db.execute(
+                select(CustomerSubscription)
+                .where(CustomerSubscription.id == fulfilment.subscription_id)
+                .with_for_update()
+            )
+        ).scalar_one()
+
+        if body.status == "succeeded":
+            if (
+                sub.status != SubscriptionStatus.ACTIVE
+                or fulfilment.status != FulfilmentStatus.SCHEDULED
+                or fulfilment.payment_status != PaymentStatus.PENDING
+            ):
+                payment.status = PaymentStatus.PAID
+                payment.verified_at = now
+                existing_refund = (
+                    await db.execute(select(Refund).where(Refund.payment_id == payment.id))
+                ).scalar_one_or_none()
+                if not existing_refund:
+                    refund = Refund(
+                        fulfilment_id=fulfilment.id,
+                        payment_id=payment.id,
+                        amount=payment.amount,
+                        reason=f"Auto-refund: late/conflicting UPI payment for meal in state '{fulfilment.status.value}'",
+                    )
+                    db.add(refund)
+                    await db.flush()
+                    refund_to_process_id = str(refund.id)
+                await db.commit()
+                if refund_to_process_id:
+                    await request.app.state.arq.enqueue_job("process_refund", refund_to_process_id)
+                return {
+                    "status": "late_fulfilment_payment_refund_initiated",
+                    "fulfilment_status": fulfilment.status.value,
+                    "refund_id": refund_to_process_id,
+                }
+
+            payment.status = PaymentStatus.PAID
+            payment.verified_at = now
+            fulfilment.payment_status = PaymentStatus.PAID
+            notifs.append(
+                await create_notification(
+                    db,
+                    user_id=sub.customer_id,
+                    category=NotificationCategory.PAYMENT,
+                    title=f"Meal payment confirmed ({fulfilment.meal_slot})",
+                    body=f"UPI payment of ₹{payment.amount} verified for {fulfilment.scheduled_date.isoformat()}.",
+                    entity_type="subscription_fulfilment",
+                    entity_id=str(fulfilment.id),
+                    is_transactional=True,
+                )
+            )
+        else:
+            payment.status = PaymentStatus.FAILED
+            if fulfilment.payment_status == PaymentStatus.PENDING:
+                fulfilment.payment_status = PaymentStatus.FAILED
+            notifs.append(
+                await create_notification(
+                    db,
+                    user_id=sub.customer_id,
+                    category=NotificationCategory.PAYMENT,
+                    title=f"Meal payment failed ({fulfilment.meal_slot})",
+                    body=f"UPI payment for {fulfilment.scheduled_date.isoformat()} failed. Please retry or select COD.",
+                    entity_type="subscription_fulfilment",
+                    entity_id=str(fulfilment.id),
+                    is_transactional=True,
+                )
+            )
+
+        await db.commit()
+        await enqueue_push_deliveries(request.app.state.arq, notifs)
+        return {
+            "status": "processed",
+            "fulfilment_status": fulfilment.status.value,
+            "payment_status": payment.status.value,
+        }
+
+    raise HTTPException(status_code=500, detail="Payment record has no linked target")

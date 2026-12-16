@@ -115,6 +115,9 @@ class Kitchen(UUIDTimestampMixin, Base):
 
     rating_avg: Mapped[Decimal] = mapped_column(Numeric(3, 2), default=Decimal("0.00"), nullable=False)
     review_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    penalty_reset_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     menu_items: Mapped[list["MenuItem"]] = relationship(back_populates="kitchen", cascade="all, delete-orphan")
 

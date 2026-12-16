@@ -14,6 +14,7 @@ from app.models.operations import (
     TicketCategory,
     TicketStatus,
 )
+from app.models.orders import PaymentMethod, PaymentStatus 
 VALID_WEEKDAYS = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
 
 class ORMBase(BaseModel):
@@ -79,6 +80,9 @@ class FulfilmentOut(ORMBase):
     scheduled_date: date
     meal_slot: str
     status: FulfilmentStatus
+    payment_method: PaymentMethod | None = None
+    payment_status: PaymentStatus = PaymentStatus.UNSELECTED
+
 
 
 class CustomerSubscriptionOut(ORMBase):
@@ -92,13 +96,13 @@ class CustomerSubscriptionOut(ORMBase):
     per_meal_price_snapshot: Decimal
     start_date: date
     status: SubscriptionStatus
+    payment_deadline_at: datetime | None = None
     remaining_meals: int
     served_meals: int
     skipped_meals: int
     payment_reference: str | None = None
     refund_initiated: bool = False
     fulfilments: list[FulfilmentOut]
-
 
 # --- Reviews ---
 class ReviewCreateRequest(BaseModel):
@@ -185,3 +189,15 @@ class KitchenEarningsSummaryOut(BaseModel):
     pending_payable_balance: Decimal
     settled_payout_total: Decimal
     entries: list[LedgerEntryOut]
+
+
+
+class FulfilmentPaymentRequest(BaseModel):
+    method: PaymentMethod
+
+
+class FulfilmentPaymentResponse(BaseModel):
+    fulfilment: FulfilmentOut
+    provider_reference: str | None = None
+
+

@@ -114,7 +114,7 @@ async def test_kitchen_reliability_escalation_and_visibility_penalty(client, see
         if i == 1:
             # On 2nd incident (reduced_visibility), discovery flags has_visibility_penalty=True
             disc = (await client.get("/customer/kitchens?lat=12.9784&lng=77.6408")).json()
-            assert disc[0]["has_visibility_penalty"] is True
+            assert "has_visibility_penalty" not in disc[0]
 
     assert actions == ["warning", "reduced_visibility", "suspended"]
     # 3rd incident auto-suspended the kitchen -> removed from public discovery

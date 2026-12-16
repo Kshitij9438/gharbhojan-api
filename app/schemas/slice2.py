@@ -102,3 +102,4 @@ class RefundOut(ORMBase):
     provider_refund_ref: str | None
     processed_at: datetime | None
     created_at: datetime
+    fulfilment_id: uuid.UUID | None = None

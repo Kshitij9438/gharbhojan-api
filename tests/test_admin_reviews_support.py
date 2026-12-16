@@ -50,7 +50,7 @@ async def test_admin_onboarding_guards_doc_review_config_and_users(client, seed_
         )
     ).status_code == 409
 
-    # Attach 4 docs, submit, reject one doc -> approval blocked (422) -> verify doc -> approve succeeds
+    # Attach 4 docs, submit, reject one doc -> approval blocked (422)
     doc_ids = {}
     for dt in ("identity_proof", "address_proof", "fssai_licence", "kitchen_photo"):
         doc = (
@@ -79,11 +79,27 @@ async def test_admin_onboarding_guards_doc_review_config_and_users(client, seed_
         )
     ).status_code == 422
 
+    # Verify FSSAI -> still blocked (422) while other 3 docs remain pending (Item 7)
     await client.post(
         f"/admin/documents/{doc_ids['fssai_licence']}/review",
         headers=adm_h,
         json={"status": "verified", "reason": "Clear scan confirmed"},
     )
+    assert (
+        await client.post(
+            f"/admin/kitchen-applications/{draft['id']}/decision",
+            headers=adm_h,
+            json={"status": "approved", "reason": "Should fail while docs are still pending"},
+        )
+    ).status_code == 422
+
+    # Verify remaining 3 docs -> approval succeeds
+    for dt in ("identity_proof", "address_proof", "kitchen_photo"):
+        await client.post(
+            f"/admin/documents/{doc_ids[dt]}/review",
+            headers=adm_h,
+            json={"status": "verified", "reason": f"{dt} verified"},
+        )
     approved = await client.post(
         f"/admin/kitchen-applications/{draft['id']}/decision",
         headers=adm_h,

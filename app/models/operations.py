@@ -19,7 +19,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
 from app.models.base import UUIDTimestampMixin
 from app.models.users import enum_col
-
+from app.models.orders import PaymentMethod, PaymentStatus
 
 class SubscriptionPlanType(StrEnum):
     DAILY = "daily"
@@ -119,6 +119,7 @@ class CustomerSubscription(UUIDTimestampMixin, Base):
     status: Mapped[SubscriptionStatus] = mapped_column(
         enum_col(SubscriptionStatus), default=SubscriptionStatus.ACTIVE, nullable=False, index=True
     )
+    payment_deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     fulfilments: Mapped[list["SubscriptionFulfilment"]] = relationship(
         back_populates="subscription",
@@ -145,6 +146,13 @@ class SubscriptionFulfilment(UUIDTimestampMixin, Base):
     meal_slot: Mapped[str] = mapped_column(String(24), nullable=False)
     status: Mapped[FulfilmentStatus] = mapped_column(
         enum_col(FulfilmentStatus), default=FulfilmentStatus.SCHEDULED, nullable=False
+    )
+    payment_method: Mapped[PaymentMethod | None] = mapped_column(enum_col(PaymentMethod), nullable=True)
+    payment_status: Mapped[PaymentStatus] = mapped_column(
+        enum_col(PaymentStatus),
+        default=PaymentStatus.UNSELECTED,
+        server_default="unselected",
+        nullable=False,
     )
 
     subscription: Mapped["CustomerSubscription"] = relationship(back_populates="fulfilments")

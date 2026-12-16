@@ -8,10 +8,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
 from app.domain.dispatch import dispatch_next_delivery_offer, record_kitchen_incident
-from app.domain.geo import haversine_km, ist_today
+from app.domain.geo import haversine_km, is_fssai_valid, ist_today
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.domain.order_machine import (
     DomainRuleError,
@@ -34,6 +35,7 @@ from app.models import (
     KitchenIncidentType,
     Locality,
     MenuItem,
+    Notification,
     NotificationCategory,
     Order,
     OrderEvent,
@@ -165,6 +167,8 @@ async def place_order(
 
     if kitchen.application_status != KitchenApplicationStatus.APPROVED or not kitchen.is_active or not locality.is_active:
         raise HTTPException(status_code=400, detail="Kitchen is not approved or active")
+    if not is_fssai_valid(kitchen.fssai_valid_until):
+        raise HTTPException(status_code=400, detail="Kitchen FSSAI licence has expired")
     if body.order_type == OrderType.IMMEDIATE and not kitchen.is_open:
         raise HTTPException(status_code=400, detail="Kitchen is currently closed for immediate orders")
 
@@ -280,6 +284,7 @@ async def place_order(
         body=f"Accept within {cfg.kitchen_accept_seconds}s.",
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.commit()
 
@@ -333,7 +338,21 @@ async def list_orders(
         stmt = stmt.where(Order.status == status_filter)
 
     rows = (await db.execute(stmt)).scalars().all()
-    return [_serialize_order(o, user.role, has_accepted_assignment=has_accepted_assignment) for o in rows]
+    result = [_serialize_order(o, user.role, has_accepted_assignment=has_accepted_assignment) for o in rows]
+
+    # FR-078: Audit support staff access to order listings
+    if user.role == UserRole.SUPPORT:
+        record_audit(
+            db,
+            actor=user,
+            action="support.orders_listed",
+            target_type="order",
+            target_id=str(customer_id or kitchen_id or "all"),
+            details={"count": len(result), "status": status_filter.value if status_filter else None},
+        )
+        await db.commit()
+
+    return result
 
 
 @router.get("/{order_id}", response_model=OrderOut)
@@ -370,7 +389,21 @@ async def get_order(
             raise HTTPException(status_code=403, detail="Access denied")
         has_accepted_assignment = has_assignment is not None
 
-    return _serialize_order(order, user.role, has_accepted_assignment=has_accepted_assignment)
+    result = _serialize_order(order, user.role, has_accepted_assignment=has_accepted_assignment)
+
+    # FR-078: Audit support staff viewing an individual order
+    if user.role == UserRole.SUPPORT:
+        record_audit(
+            db,
+            actor=user,
+            action="support.order_viewed",
+            target_type="order",
+            target_id=str(order.id),
+            details={"order_code": order.order_code},
+        )
+        await db.commit()
+
+    return result
 
 
 @router.get("/{order_id}/refunds", response_model=list[RefundOut])
@@ -423,6 +456,7 @@ async def customer_cancel_order(
         body="Customer cancelled the order before kitchen acceptance.",
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.commit()
     await enqueue_push_deliveries(request.app.state.arq, [notif])
@@ -460,6 +494,7 @@ async def accept_order(
                 body="The kitchen did not respond within the acceptance window. No payment was taken.",
                 entity_type="order",
                 entity_id=str(order.id),
+                is_transactional=True,
             )
             await db.commit()
             await enqueue_push_deliveries(request.app.state.arq, [exp_notif])
@@ -482,6 +517,7 @@ async def accept_order(
         body=f"Complete UPI payment or select COD within {cfg.upi_payment_seconds}s.",
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.commit()
 
@@ -523,6 +559,7 @@ async def reject_order(
         body=f"Kitchen declined your order: {body.reason}",
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.commit()
     await enqueue_push_deliveries(request.app.state.arq, [notif])
@@ -552,7 +589,7 @@ async def select_payment_method(
 
     cfg = await _get_config(db)
     provider_ref: str | None = None
-    notifs = []
+    notifs: list[Notification] = []
 
     if body.method == PaymentMethod.COD:
         completed_count = (
@@ -606,6 +643,7 @@ async def select_payment_method(
                 body="Customer selected Cash on Delivery. You may begin preparation.",
                 entity_type="order",
                 entity_id=str(order.id),
+                is_transactional=True,
             )
         )
     else:
@@ -667,6 +705,7 @@ async def start_preparing(
         body=f"Estimated preparation time: {order.prep_estimate_mins} mins.",
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.commit()
     await enqueue_push_deliveries(request.app.state.arq, [notif])
@@ -705,6 +744,7 @@ async def report_prep_delay(
         body=f"Revised prep time: {body.revised_prep_mins} mins — {body.delay_note}",
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.commit()
     await enqueue_push_deliveries(request.app.state.arq, [notif])
@@ -732,8 +772,16 @@ async def mark_ready_for_pickup(
         )
     )
     cfg = await _get_config(db)
-    await dispatch_next_delivery_offer(db, order=order, cfg=cfg, arq_pool=request.app.state.arq)
+    notifs: list[Notification] = []
+    await dispatch_next_delivery_offer(
+        db,
+        order=order,
+        cfg=cfg,
+        arq_pool=request.app.state.arq,
+        out_notifications=notifs,
+    )
     await db.commit()
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
     return _serialize_order(await _load_order_full(db, order.id), owner.role)
 
 
@@ -801,6 +849,7 @@ async def kitchen_cancel_after_accept(
         body=f"{body.reason}." + (" Full refund initiated." if needs_refund else ""),
         entity_type="order",
         entity_id=str(order.id),
+        is_transactional=True,
     )
     await db.commit()
 

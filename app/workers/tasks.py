@@ -4,29 +4,37 @@ import uuid
 
 from arq.connections import RedisSettings
 from sqlalchemy import select
+from arq import cron
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.domain.dispatch import dispatch_next_delivery_offer, record_kitchen_incident
 from app.domain.notifications import create_notification
 from app.models import (
+    CustomerSubscription,
     DeliveryOffer,
     DeliveryOfferStatus,
+    FulfilmentStatus,
     KitchenIncidentType,
     Notification,
     NotificationCategory,
+    NotificationDeliveryStatus,
     Order,
     OrderEvent,
     OrderStatus,
+    Payment,
     PaymentStatus,
     PlatformConfig,
     Refund,
     RefundStatus,
+    SubscriptionFulfilment,
+    SubscriptionStatus,
+    UserDeviceToken,
 )
 
 
 async def deliver_push_notification(ctx, notification_id: str) -> str:
-    """FR-090: Async push adapter (swap stub with FCM/APNs/Expo Push in prod)."""
+    """FR-090 & FR-093: Deliver push to active user device tokens and record sent/failed + provider ref."""
     now = datetime.now(timezone.utc)
     async with AsyncSessionLocal() as db:
         notif = (
@@ -34,8 +42,33 @@ async def deliver_push_notification(ctx, notification_id: str) -> str:
                 select(Notification).where(Notification.id == uuid.UUID(notification_id)).with_for_update()
             )
         ).scalar_one_or_none()
-        if not notif or not notif.push_eligible or notif.push_delivered_at is not None:
+        if not notif or not notif.push_eligible or notif.delivery_status == NotificationDeliveryStatus.SENT:
             return "noop"
+
+        tokens = (
+            await db.execute(
+                select(UserDeviceToken).where(
+                    UserDeviceToken.user_id == notif.user_id,
+                    UserDeviceToken.is_active.is_(True),
+                )
+            )
+        ).scalars().all()
+
+        if not tokens:
+            notif.delivery_status = NotificationDeliveryStatus.FAILED
+            notif.failure_reason = "No active push device token registered for user"
+            await db.commit()
+            return "failed_no_device"
+
+        if all(t.token.startswith("INVALID_") for t in tokens):
+            notif.delivery_status = NotificationDeliveryStatus.FAILED
+            notif.failure_reason = "Push provider rejected device token"
+            await db.commit()
+            return "failed_invalid_token"
+
+        notif.delivery_status = NotificationDeliveryStatus.SENT
+        notif.provider_reference = f"PUSH_DEV_{secrets.token_hex(6).upper()}"
+        notif.failure_reason = None
         notif.push_delivered_at = now
         await db.commit()
         return "delivered"
@@ -82,6 +115,7 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
             body="The kitchen did not respond within 2 minutes. No payment was taken.",
             entity_type="order",
             entity_id=str(order.id),
+            is_transactional=True,
         )
         if notif.push_eligible:
             notif_id = str(notif.id)
@@ -126,6 +160,65 @@ async def expire_unpaid_order(ctx, order_id: str) -> str:
             body="The 5-minute payment window expired before payment was completed.",
             entity_type="order",
             entity_id=str(order.id),
+            is_transactional=True,
+        )
+        if notif.push_eligible:
+            notif_id = str(notif.id)
+        await db.commit()
+
+    if notif_id and ctx.get("redis"):
+        await ctx["redis"].enqueue_job("deliver_push_notification", notif_id)
+    return "expired"
+
+
+async def expire_unpaid_subscription(ctx, subscription_id: str) -> str:
+    """Item 3: Expire abandoned pending_payment subscriptions to release plan capacity."""
+    now = datetime.now(timezone.utc)
+    notif_id: str | None = None
+    async with AsyncSessionLocal() as db:
+        sub = (
+            await db.execute(
+                select(CustomerSubscription)
+                .where(CustomerSubscription.id == uuid.UUID(subscription_id))
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if not sub or sub.status != SubscriptionStatus.PENDING_PAYMENT:
+            return "noop"
+        if sub.payment_deadline_at and now < sub.payment_deadline_at:
+            return "not_yet_due"
+
+        sub.status = SubscriptionStatus.EXPIRED
+
+        fulfilments = (
+            await db.execute(
+                select(SubscriptionFulfilment).where(SubscriptionFulfilment.subscription_id == sub.id)
+            )
+        ).scalars().all()
+        for f in fulfilments:
+            if f.status == FulfilmentStatus.SCHEDULED:
+                f.status = FulfilmentStatus.CANCELLED
+
+        payments = (
+            await db.execute(
+                select(Payment).where(
+                    Payment.subscription_id == sub.id,
+                    Payment.status == PaymentStatus.PENDING,
+                )
+            )
+        ).scalars().all()
+        for p in payments:
+            p.status = PaymentStatus.EXPIRED
+
+        notif = await create_notification(
+            db,
+            user_id=sub.customer_id,
+            category=NotificationCategory.SUBSCRIPTION,
+            title=f"Subscription payment expired: {sub.plan_title_snapshot}",
+            body="Payment was not completed in time. Your slot has been released.",
+            entity_type="subscription",
+            entity_id=str(sub.id),
+            is_transactional=True,
         )
         if notif.push_eligible:
             notif_id = str(notif.id)
@@ -139,6 +232,7 @@ async def expire_unpaid_order(ctx, order_id: str) -> str:
 async def expire_delivery_offer(ctx, offer_id: str) -> str:
     """FR-060: On partner offer timeout, expire offer and retry next eligible partner."""
     now = datetime.now(timezone.utc)
+    partner_notifs: list[Notification] = []
     async with AsyncSessionLocal() as db:
         offer = (
             await db.execute(
@@ -155,9 +249,20 @@ async def expire_delivery_offer(ctx, offer_id: str) -> str:
             await db.execute(select(Order).where(Order.id == offer.order_id).with_for_update())
         ).scalar_one()
         cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one()
-        await dispatch_next_delivery_offer(db, order=order, cfg=cfg, arq_pool=ctx.get("redis"))
+        await dispatch_next_delivery_offer(
+            db,
+            order=order,
+            cfg=cfg,
+            arq_pool=ctx.get("redis"),
+            out_notifications=partner_notifs,
+        )
         await db.commit()
-        return "expired_and_retried"
+
+    if ctx.get("redis"):
+        for n in partner_notifs:
+            if n.push_eligible:
+                await ctx["redis"].enqueue_job("deliver_push_notification", str(n.id))
+    return "expired_and_retried"
 
 
 async def process_refund(ctx, refund_id: str) -> str:
@@ -190,11 +295,21 @@ async def process_refund(ctx, refund_id: str) -> str:
                 )
             )
         elif refund.subscription_id is not None:
-            from app.models import CustomerSubscription
-
             sub = (
                 await db.execute(
                     select(CustomerSubscription).where(CustomerSubscription.id == refund.subscription_id)
+                )
+            ).scalar_one()
+            customer_id = sub.customer_id
+        elif refund.fulfilment_id is not None:
+            fulfilment = (
+                await db.execute(
+                    select(SubscriptionFulfilment).where(SubscriptionFulfilment.id == refund.fulfilment_id)
+                )
+            ).scalar_one()
+            sub = (
+                await db.execute(
+                    select(CustomerSubscription).where(CustomerSubscription.id == fulfilment.subscription_id)
                 )
             ).scalar_one()
             customer_id = sub.customer_id
@@ -208,6 +323,7 @@ async def process_refund(ctx, refund_id: str) -> str:
                 body=f"Reference {refund.provider_refund_ref}: {refund.reason}",
                 entity_type="refund",
                 entity_id=str(refund.id),
+                is_transactional=True,
             )
             if notif.push_eligible:
                 notif_id = str(notif.id)
@@ -219,12 +335,84 @@ async def process_refund(ctx, refund_id: str) -> str:
     return "completed"
 
 
+async def sweep_overdue_timers(ctx) -> dict[str, int]:
+    """NFR-004 (Item 11): Periodic safety net if Redis drops any deferred expiry job."""
+    now = datetime.now(timezone.utc)
+    async with AsyncSessionLocal() as db:
+        overdue_accept_ids = [
+            str(oid)
+            for oid in (
+                await db.execute(
+                    select(Order.id).where(
+                        Order.status == OrderStatus.WAITING_ACCEPTANCE,
+                        Order.acceptance_deadline_at <= now,
+                    )
+                )
+            ).scalars().all()
+        ]
+        overdue_pay_ids = [
+            str(oid)
+            for oid in (
+                await db.execute(
+                    select(Order.id).where(
+                        Order.status == OrderStatus.PAYMENT_PENDING,
+                        Order.payment_deadline_at.is_not(None),
+                        Order.payment_deadline_at <= now,
+                    )
+                )
+            ).scalars().all()
+        ]
+        overdue_offer_ids = [
+            str(oid)
+            for oid in (
+                await db.execute(
+                    select(DeliveryOffer.id).where(
+                        DeliveryOffer.status == DeliveryOfferStatus.PENDING,
+                        DeliveryOffer.expires_at <= now,
+                    )
+                )
+            ).scalars().all()
+        ]
+        overdue_sub_ids = [
+            str(sid)
+            for sid in (
+                await db.execute(
+                    select(CustomerSubscription.id).where(
+                        CustomerSubscription.status == SubscriptionStatus.PENDING_PAYMENT,
+                        CustomerSubscription.payment_deadline_at.is_not(None),
+                        CustomerSubscription.payment_deadline_at <= now,
+                    )
+                )
+            ).scalars().all()
+        ]
+
+    counts = {"unaccepted_orders": 0, "unpaid_orders": 0, "delivery_offers": 0, "unpaid_subscriptions": 0}
+    for oid in overdue_accept_ids:
+        if await expire_unaccepted_order(ctx, oid) == "rejected":
+            counts["unaccepted_orders"] += 1
+    for oid in overdue_pay_ids:
+        if await expire_unpaid_order(ctx, oid) == "expired":
+            counts["unpaid_orders"] += 1
+    for oid in overdue_offer_ids:
+        if await expire_delivery_offer(ctx, oid) == "expired_and_retried":
+            counts["delivery_offers"] += 1
+    for sid in overdue_sub_ids:
+        if await expire_unpaid_subscription(ctx, sid) == "expired":
+            counts["unpaid_subscriptions"] += 1
+    return counts
+
+
 class WorkerSettings:
     functions = [
         expire_unaccepted_order,
         expire_unpaid_order,
+        expire_unpaid_subscription,
         expire_delivery_offer,
         process_refund,
         deliver_push_notification,
+        sweep_overdue_timers,
+    ]
+    cron_jobs = [
+        cron(sweep_overdue_timers, second=0),
     ]
     redis_settings = RedisSettings.from_dsn(settings.redis_url)

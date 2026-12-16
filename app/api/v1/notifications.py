@@ -1,16 +1,74 @@
 from datetime import datetime, timezone
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import get_current_user
-from app.models import Notification, User
-from app.schemas.patch3 import NotificationOut
+from app.models import Notification, User, UserDeviceToken
+from app.schemas.patch3 import DeviceTokenCreate, DeviceTokenOut, NotificationOut
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
+
+
+@router.post("/devices", response_model=DeviceTokenOut, status_code=status.HTTP_201_CREATED)
+async def register_device_token(
+    body: DeviceTokenCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    existing = (
+        await db.execute(select(UserDeviceToken).where(UserDeviceToken.token == body.token))
+    ).scalar_one_or_none()
+    if existing:
+        existing.user_id = user.id
+        existing.platform = body.platform
+        existing.is_active = True
+        await db.commit()
+        await db.refresh(existing)
+        return existing
+
+    rec = UserDeviceToken(user_id=user.id, platform=body.platform, token=body.token, is_active=True)
+    db.add(rec)
+    await db.commit()
+    await db.refresh(rec)
+    return rec
+
+
+@router.get("/devices", response_model=list[DeviceTokenOut])
+async def list_my_devices(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = (
+        await db.execute(
+            select(UserDeviceToken).where(
+                UserDeviceToken.user_id == user.id, UserDeviceToken.is_active.is_(True)
+            )
+        )
+    ).scalars().all()
+    return list(rows)
+
+
+@router.delete("/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def deactivate_device_token(
+    device_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    rec = (
+        await db.execute(
+            select(UserDeviceToken).where(
+                UserDeviceToken.id == device_id, UserDeviceToken.user_id == user.id
+            )
+        )
+    ).scalar_one_or_none()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Device token not found")
+    rec.is_active = False
+    await db.commit()
 
 
 @router.get("", response_model=list[NotificationOut])

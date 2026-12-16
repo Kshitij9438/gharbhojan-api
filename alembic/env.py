@@ -79,12 +79,14 @@ async def run_async_migrations() -> None:
     await connectable.dispose()
 
 
+
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode."""
-
-    asyncio.run(run_async_migrations())
-
-
+    connection = config.attributes.get("connection", None)
+    if connection is not None:
+        do_run_migrations(connection)
+    else:
+        asyncio.run(run_async_migrations())
 if context.is_offline_mode():
     run_migrations_offline()
 else:
