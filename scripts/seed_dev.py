@@ -1,5 +1,5 @@
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -9,6 +9,8 @@ from app.core.security import hash_password
 from app.domain.geo import ist_today
 from app.models import (
     DeliveryPartnerProfile,
+    DocumentType,
+    DocumentVerificationStatus,
     FoodCategory,
     Kitchen,
     KitchenApplication,
@@ -18,12 +20,16 @@ from app.models import (
     PlatformConfig,
     User,
     UserRole,
+    VerificationDocument,
 )
 
 
 async def seed():
+    now = datetime.now(timezone.utc)
+    next_year = ist_today() + timedelta(days=365)
+
     async with AsyncSessionLocal() as db:
-        # 0. Default PlatformConfig (Bug 1)
+        # 0. Default PlatformConfig
         cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
         if not cfg:
             db.add(PlatformConfig(key="default"))
@@ -39,6 +45,7 @@ async def seed():
                 password_hash=hash_password("AdminPass123!"),
             )
             db.add(admin)
+            await db.flush()
 
         # 2. Indiranagar Locality
         loc = (
@@ -72,7 +79,7 @@ async def seed():
                 )
             )
 
-        # 4. Approved Kitchen Owner + Kitchen + Menu Item
+        # 4. Approved Kitchen Owner + Kitchen + Verified Docs + Menu Item
         owner = (await db.execute(select(User).where(User.phone == "9880144512"))).scalar_one_or_none()
         if not owner:
             owner = User(
@@ -104,14 +111,44 @@ async def seed():
                 operating_hours="08:00 AM - 10:00 PM",
                 fssai_number="DEMO-FSSAI-21226009001421",
                 fssai_category="Registration",
-                fssai_valid_until=ist_today() + timedelta(days=365),
+                fssai_valid_until=next_year,
                 rating_avg=Decimal("4.90"),
                 review_count=214,
             )
             db.add(kitchen)
             await db.flush()
 
-            db.add(KitchenApplication(kitchen_id=kitchen.id, status=KitchenApplicationStatus.APPROVED))
+            app_rec = KitchenApplication(
+                kitchen_id=kitchen.id,
+                status=KitchenApplicationStatus.APPROVED,
+                submitted_at=now,
+                reviewer_id=admin.id,
+                review_note="Seeded dev kitchen — all documents verified",
+                decided_at=now,
+            )
+            db.add(app_rec)
+            await db.flush()
+
+            for doc_type in (
+                DocumentType.IDENTITY_PROOF,
+                DocumentType.ADDRESS_PROOF,
+                DocumentType.FSSAI_LICENCE,
+                DocumentType.KITCHEN_PHOTO,
+            ):
+                db.add(
+                    VerificationDocument(
+                        application_id=app_rec.id,
+                        doc_type=doc_type,
+                        file_key=f"seed/{kitchen.id}/{doc_type.value}.jpg",
+                        document_number=kitchen.fssai_number if doc_type == DocumentType.FSSAI_LICENCE else None,
+                        metadata_category=kitchen.fssai_category if doc_type == DocumentType.FSSAI_LICENCE else None,
+                        valid_until=next_year if doc_type == DocumentType.FSSAI_LICENCE else None,
+                        verification_status=DocumentVerificationStatus.VERIFIED,
+                        reviewed_by=admin.id,
+                        reviewed_at=now,
+                    )
+                )
+
             db.add(
                 MenuItem(
                     kitchen_id=kitchen.id,

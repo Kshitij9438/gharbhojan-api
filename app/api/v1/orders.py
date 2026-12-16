@@ -174,7 +174,7 @@ async def place_order(
     if body.order_type == OrderType.IMMEDIATE and not kitchen.is_open:
         raise HTTPException(status_code=400, detail="Kitchen is currently closed for immediate orders")
 
-    # Bug 6 & FR-016/FR-019/FR-034: Fail-closed operating days, operating hours & slot-time validation
+    # FR-016/FR-019/FR-034: Fail-closed operating days, operating hours & slot-time validation
     service_day = WEEKDAY_NAMES[service_date.weekday()]
     if service_day not in (kitchen.operating_days or []):
         raise HTTPException(status_code=400, detail=f"Kitchen does not operate on {service_day}")
@@ -527,7 +527,7 @@ async def accept_order(
         already_paid = kitchen_accept(order, cfg, utcnow())
     except DomainRuleError as exc:
         if exc.code == "ACCEPTANCE_EXPIRED":
-            _, timeout_refund_id = await reconcile_failed_subscription_order(
+            is_sub_order, timeout_refund_id = await reconcile_failed_subscription_order(
                 db,
                 order=order,
                 target_status=FulfilmentStatus.MISSED,
@@ -535,13 +535,15 @@ async def accept_order(
                 issue_refund=True,
             )
             db.add(OrderEvent(order_id=order.id, status=OrderStatus.REJECTED, actor_role="system", note=exc.message))
-            await record_kitchen_incident(
-                db,
-                kitchen_id=order.kitchen_id,
-                order_id=order.id,
-                incident_type=KitchenIncidentType.ACCEPTANCE_TIMEOUT,
-                cfg=cfg,
-            )
+            # Bug 1: Manual-mode subscription timeouts refund without penalizing kitchen reliability
+            if not is_sub_order:
+                await record_kitchen_incident(
+                    db,
+                    kitchen_id=order.kitchen_id,
+                    order_id=order.id,
+                    incident_type=KitchenIncidentType.ACCEPTANCE_TIMEOUT,
+                    cfg=cfg,
+                )
             exp_notif = await create_notification(
                 db,
                 user_id=order.customer_id,
@@ -562,7 +564,6 @@ async def accept_order(
         raise
 
     if already_paid:
-        # Bug 3: Pre-paid / COD-selected subscription order jumps directly to PAYMENT_CONFIRMED
         db.add(
             OrderEvent(
                 order_id=order.id,

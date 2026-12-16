@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import uuid
 
@@ -12,7 +12,7 @@ from app.core.database import get_db
 from app.core.security import hash_password, require_roles
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import dispatch_next_delivery_offer
-from app.domain.geo import is_fssai_valid
+from app.domain.geo import is_fssai_valid, ist_today
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
     AccountStatus,
@@ -52,6 +52,8 @@ from app.schemas.patch3 import (
     AdminDashboardOut,
     AdminUserCreateRequest,
     DocumentReviewRequest,
+    KitchenComplianceItemOut,
+    KitchenFssaiUpdateRequest,
     LocalityUpdate,
     PlatformConfigOut,
     PlatformConfigUpdate,
@@ -485,7 +487,7 @@ async def update_user_status(
     return target
 
 
-# --- Kitchen Onboarding & Document Verification (FR-012, NFR-018) ---
+# --- Kitchen Onboarding, Document Verification & FSSAI Compliance (FR-012, NFR-018) ---
 @router.get("/kitchen-applications/{application_id}/documents", response_model=list[VerificationDocOut])
 async def view_application_documents(
     application_id: uuid.UUID,
@@ -651,6 +653,95 @@ async def decide_kitchen_application(
     await enqueue_push_deliveries(request.app.state.arq, [notif])
     await db.refresh(app_record)
     return app_record
+
+
+@router.get("/kitchens/compliance-review", response_model=list[KitchenComplianceItemOut])
+async def list_kitchens_needing_fssai_review(
+    expiring_within_days: int = Query(default=30, ge=0, le=365),
+    _: User = Depends(require_roles(UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Bug 2 & NFR-018: List approved kitchens with missing, expired, or soon-expiring FSSAI dates."""
+    today = ist_today()
+    soon_cutoff = today + timedelta(days=expiring_within_days)
+    rows = (
+        await db.execute(
+            select(Kitchen, User)
+            .join(User, Kitchen.owner_id == User.id)
+            .where(Kitchen.application_status == KitchenApplicationStatus.APPROVED)
+            .order_by(Kitchen.fssai_valid_until.asc().nullsfirst())
+        )
+    ).all()
+
+    out: list[KitchenComplianceItemOut] = []
+    for kitchen, owner in rows:
+        if kitchen.fssai_valid_until is None:
+            issue = "missing_fssai_valid_until"
+        elif kitchen.fssai_valid_until < today:
+            issue = "expired"
+        elif kitchen.fssai_valid_until <= soon_cutoff:
+            issue = "expiring_soon"
+        else:
+            continue
+        out.append(
+            KitchenComplianceItemOut(
+                kitchen_id=kitchen.id,
+                kitchen_name=kitchen.name,
+                owner_name=owner.full_name,
+                owner_phone=owner.phone,
+                is_active=kitchen.is_active,
+                fssai_number=kitchen.fssai_number,
+                fssai_category=kitchen.fssai_category,
+                fssai_valid_until=kitchen.fssai_valid_until,
+                compliance_issue=issue,
+            )
+        )
+    return out
+
+
+@router.patch("/kitchens/{kitchen_id}/fssai")
+async def update_kitchen_fssai_compliance(
+    kitchen_id: uuid.UUID,
+    body: KitchenFssaiUpdateRequest,
+    admin: User = Depends(require_roles(UserRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Bug 2 & NFR-018: Audited admin update of verified FSSAI metadata after document review."""
+    if not is_fssai_valid(body.fssai_valid_until):
+        raise HTTPException(status_code=422, detail="fssai_valid_until must be today or a future IST date")
+
+    kitchen = (
+        await db.execute(select(Kitchen).where(Kitchen.id == kitchen_id).with_for_update())
+    ).scalar_one_or_none()
+    if not kitchen:
+        raise HTTPException(status_code=404, detail="Kitchen not found")
+
+    old_date = kitchen.fssai_valid_until
+    if body.fssai_number is not None:
+        kitchen.fssai_number = body.fssai_number
+    if body.fssai_category is not None:
+        kitchen.fssai_category = body.fssai_category
+    kitchen.fssai_valid_until = body.fssai_valid_until
+
+    record_audit(
+        db,
+        actor=admin,
+        action="kitchen.fssai_updated",
+        target_type="kitchen",
+        target_id=str(kitchen.id),
+        reason=body.reason,
+        details={
+            "old_valid_until": old_date.isoformat() if old_date else None,
+            "new_valid_until": body.fssai_valid_until.isoformat(),
+        },
+    )
+    await db.commit()
+    return {
+        "kitchen_id": str(kitchen.id),
+        "fssai_number": kitchen.fssai_number,
+        "fssai_category": kitchen.fssai_category,
+        "fssai_valid_until": kitchen.fssai_valid_until.isoformat(),
+    }
 
 
 @router.post("/kitchens/{kitchen_id}/suspend")

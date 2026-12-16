@@ -98,6 +98,9 @@ class PlatformConfig(UUIDTimestampMixin, Base):
     max_delivery_offer_attempts: Mapped[int] = mapped_column(
         Integer, default=3, server_default="3", nullable=False
     )
+    subscription_dispatch_lead_minutes: Mapped[int] = mapped_column(
+        Integer, default=60, server_default="60", nullable=False
+    )
 
 
 class Order(UUIDTimestampMixin, Base):

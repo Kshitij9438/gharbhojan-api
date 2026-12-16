@@ -1,21 +1,20 @@
-from ast import Import
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.domain.geo import WEEKDAY_NAMES
 from app.models import (
     AccountStatus,
     DocumentVerificationStatus,
     FoodCategory,
     NotificationCategory,
-    UserRole,
     NotificationDeliveryStatus,
+    UserRole,
 )
 from app.schemas.slice4 import TicketOut
-from pydantic import field_validator   
-from app.domain.geo import WEEKDAY_NAMES 
+
 
 class ORMBase(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -44,8 +43,9 @@ class PlatformConfigOut(ORMBase):
     kitchen_incident_warn_limit: int
     kitchen_incident_suspend_limit: int
     incident_window_days: int
-    subscription_auto_confirm: bool  
+    subscription_auto_confirm: bool
     max_delivery_offer_attempts: int
+    subscription_dispatch_lead_minutes: int
 
 
 class PlatformConfigUpdate(BaseModel):
@@ -61,10 +61,11 @@ class PlatformConfigUpdate(BaseModel):
     delivery_per_km_payout: Decimal | None = Field(default=None, ge=Decimal("0.00"), le=Decimal("100.00"))
     kitchen_incident_warn_limit: int | None = Field(default=None, ge=1, le=10)
     kitchen_incident_suspend_limit: int | None = Field(default=None, ge=2, le=20)
-    reason: str = Field(min_length=3, max_length=300)
     incident_window_days: int | None = Field(default=None, ge=1, le=365)
-    subscription_auto_confirm: bool | None = None  
+    subscription_auto_confirm: bool | None = None
     max_delivery_offer_attempts: int | None = Field(default=None, ge=1, le=10)
+    subscription_dispatch_lead_minutes: int | None = Field(default=None, ge=15, le=240)
+    reason: str = Field(min_length=3, max_length=300)
 
 
 class LocalityUpdate(BaseModel):
@@ -75,7 +76,7 @@ class LocalityUpdate(BaseModel):
     reason: str = Field(min_length=3, max_length=300)
 
 
-# --- Admin Account Provisioning & Moderation (FR-003, FR-083) ---
+# --- Admin Account Provisioning, Moderation & FSSAI Compliance (FR-003, FR-083, NFR-018) ---
 class AdminUserCreateRequest(BaseModel):
     role: UserRole
     full_name: str = Field(min_length=2, max_length=120)
@@ -96,6 +97,25 @@ class UserStatusUpdateRequest(BaseModel):
 class DocumentReviewRequest(BaseModel):
     status: DocumentVerificationStatus
     reason: str = Field(min_length=3, max_length=500)
+
+
+class KitchenFssaiUpdateRequest(BaseModel):
+    fssai_number: str | None = Field(default=None, min_length=5, max_length=64)
+    fssai_category: str | None = Field(default=None, min_length=3, max_length=64)
+    fssai_valid_until: date
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class KitchenComplianceItemOut(BaseModel):
+    kitchen_id: uuid.UUID
+    kitchen_name: str
+    owner_name: str
+    owner_phone: str
+    is_active: bool
+    fssai_number: str | None
+    fssai_category: str | None
+    fssai_valid_until: date | None
+    compliance_issue: str
 
 
 class AdminDashboardOut(BaseModel):
@@ -127,6 +147,7 @@ class KitchenProfileUpdate(BaseModel):
             return list(dict.fromkeys(v))
         return v
 
+
 class MenuItemUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=140)
     description: str | None = None
@@ -149,7 +170,6 @@ class LedgerAdjustmentRequest(BaseModel):
     description: str = Field(min_length=3, max_length=250)
 
 
-
 # --- Support Ticket Notes & Search (FR-077, FR-078) ---
 class TicketNoteCreate(BaseModel):
     body: str = Field(min_length=2, max_length=2000)
@@ -167,6 +187,7 @@ class TicketNoteOut(ORMBase):
 
 class TicketDetailOut(TicketOut):
     notes: list[TicketNoteOut]
+
 
 class DeviceTokenCreate(BaseModel):
     platform: str = Field(pattern="^(android|ios|web)$")
@@ -197,6 +218,7 @@ class NotificationOut(ORMBase):
     is_read: bool
     read_at: datetime | None
     created_at: datetime
+
 
 class ForceCancelOrderRequest(BaseModel):
     reason: str = Field(min_length=4, max_length=500)

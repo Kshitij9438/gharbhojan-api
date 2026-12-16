@@ -358,6 +358,14 @@ async def upi_payment_webhook(
         ).scalar_one()
 
         if body.status == "succeeded":
+            meal_window_expired = bool(
+                fulfilment.payment_status == PaymentStatus.PENDING
+                and fulfilment.payment_deadline_at is not None
+                and now > fulfilment.payment_deadline_at
+            )
+            if meal_window_expired:
+                fulfilment.payment_status = PaymentStatus.EXPIRED
+
             if (
                 sub.status != SubscriptionStatus.ACTIVE
                 or fulfilment.status != FulfilmentStatus.SCHEDULED
@@ -390,6 +398,7 @@ async def upi_payment_webhook(
             payment.status = PaymentStatus.PAID
             payment.verified_at = now
             fulfilment.payment_status = PaymentStatus.PAID
+            fulfilment.payment_deadline_at = None
             notifs.append(
                 await create_notification(
                     db,

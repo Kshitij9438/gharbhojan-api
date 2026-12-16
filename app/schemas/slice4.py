@@ -83,6 +83,7 @@ class FulfilmentOut(ORMBase):
     payment_method: PaymentMethod | None = None
     payment_status: PaymentStatus = PaymentStatus.UNSELECTED
     order_id: uuid.UUID | None = None
+    payment_deadline_at: datetime | None = None
 
 
 

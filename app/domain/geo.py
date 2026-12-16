@@ -7,6 +7,13 @@ IST = ZoneInfo("Asia/Kolkata")
 WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _SLOT_TIME_RE = re.compile(r"\b(\d{1,2}:\d{2}\s*(?:AM|PM)?)\b", re.IGNORECASE)
 
+DEFAULT_SLOT_SERVING_TIMES: dict[str, time] = {
+    "breakfast": time(8, 0),
+    "lunch": time(12, 30),
+    "snacks": time(16, 30),
+    "dinner": time(19, 30),
+}
+
 
 def ist_now() -> datetime:
     return datetime.now(IST)
@@ -52,7 +59,7 @@ def parse_operating_hours(operating_hours: str) -> tuple[time, time] | None:
 
 
 def validate_operating_hours(operating_hours: str) -> str:
-    """Bug 6: Reject unparseable operating_hours on write."""
+    """Reject unparseable operating_hours on write."""
     if parse_operating_hours(operating_hours) is None:
         raise ValueError(
             "operating_hours must be formatted as 'HH:MM AM - HH:MM PM' or 'HH:MM - HH:MM' with distinct start and end times"
@@ -61,7 +68,7 @@ def validate_operating_hours(operating_hours: str) -> str:
 
 
 def is_within_operating_hours(operating_hours: str, current_time: time | None = None) -> bool:
-    """Bug 6 & FR-016/FR-034: Fail CLOSED if operating_hours cannot be parsed."""
+    """Fail CLOSED if operating_hours cannot be parsed."""
     parsed = parse_operating_hours(operating_hours)
     if parsed is None:
         return False
@@ -88,3 +95,33 @@ def match_meal_slot(requested_slot: str, allowed_slots: list[str]) -> str | None
         if req == s or req.startswith(f"{s} "):
             return slot
     return None
+
+
+def slot_serving_time(meal_slot: str) -> time | None:
+    """Resolve the IST serving clock time for a meal slot (explicit time or standard taxonomy default)."""
+    explicit = extract_slot_time(meal_slot)
+    if explicit is not None:
+        return explicit
+    lower = (meal_slot or "").strip().lower()
+    for name, default_t in DEFAULT_SLOT_SERVING_TIMES.items():
+        if lower == name or lower.startswith(f"{name} "):
+            return default_t
+    return None
+
+
+def is_slot_ready_for_dispatch(
+    meal_slot: str,
+    current_time: time,
+    *,
+    lead_minutes: int = 60,
+    grace_after_minutes: int = 60,
+) -> bool:
+    """Bug 1: Dispatch only within [slot_time - lead_minutes, slot_time + grace_after_minutes] IST."""
+    target = slot_serving_time(meal_slot)
+    if target is None:
+        return False
+    target_mins = target.hour * 60 + target.minute
+    now_mins = current_time.hour * 60 + current_time.minute
+    start_mins = max(0, target_mins - lead_minutes)
+    end_mins = min(23 * 60 + 59, target_mins + grace_after_minutes)
+    return start_mins <= now_mins <= end_mins

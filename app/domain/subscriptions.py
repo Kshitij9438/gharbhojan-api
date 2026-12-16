@@ -59,6 +59,84 @@ async def remaining_refundable_amount(db: AsyncSession, payment: Payment) -> Dec
     return max(remaining, Decimal("0.00"))
 
 
+async def remaining_reversible_ledger(
+    db: AsyncSession, subscription_id: uuid.UUID
+) -> tuple[Decimal, Decimal, KitchenLedgerEntry | None]:
+    """
+    Cap cumulative full-plan ledger reversals at the original upfront kitchen credit
+    so repeated 1/N rounded reversals can never drift past the original net/commission amounts.
+    Returns (remaining_commission, remaining_net, original_credit_entry).
+    """
+    entries = (
+        await db.execute(
+            select(KitchenLedgerEntry).where(KitchenLedgerEntry.subscription_id == subscription_id)
+        )
+    ).scalars().all()
+
+    orig_ledger = next(
+        (e for e in entries if e.entry_type == LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION),
+        None,
+    )
+    if orig_ledger is None:
+        return Decimal("0.00"), Decimal("0.00"), None
+
+    prior_rev_comm = sum(
+        (e.commission_amount for e in entries if e.entry_type == LedgerEntryType.ADJUSTMENT),
+        Decimal("0.00"),
+    )
+    prior_rev_net = sum(
+        (e.net_amount for e in entries if e.entry_type == LedgerEntryType.ADJUSTMENT),
+        Decimal("0.00"),
+    )
+    # prior_rev_* are negative numbers, so orig + prior_rev = remaining positive balance to reverse
+    rem_comm = max(
+        (orig_ledger.commission_amount + prior_rev_comm).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+        Decimal("0.00"),
+    )
+    rem_net = max(
+        (orig_ledger.net_amount + prior_rev_net).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+        Decimal("0.00"),
+    )
+    return rem_comm, rem_net, orig_ledger
+
+
+async def post_capped_subscription_reversal(
+    db: AsyncSession,
+    *,
+    sub: CustomerSubscription,
+    ratio: Decimal,
+    description: str,
+    order_id: uuid.UUID | None = None,
+) -> KitchenLedgerEntry | None:
+    """Post a capped pro-rata negative ledger adjustment against an upfront FULL_PLAN credit."""
+    rem_comm, rem_net, orig_ledger = await remaining_reversible_ledger(db, sub.id)
+    if orig_ledger is None or (rem_comm == Decimal("0.00") and rem_net == Decimal("0.00")):
+        return None
+
+    raw_comm = (orig_ledger.commission_amount * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    raw_net = (orig_ledger.net_amount * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    rev_comm = -min(raw_comm, rem_comm)
+    rev_net = -min(raw_net, rem_net)
+
+    if rev_comm == Decimal("0.00") and rev_net == Decimal("0.00"):
+        return None
+
+    entry = KitchenLedgerEntry(
+        kitchen_id=sub.kitchen_id,
+        order_id=order_id,
+        subscription_id=sub.id,
+        entry_type=LedgerEntryType.ADJUSTMENT,
+        description=description,
+        gross_amount=Decimal("0.00"),
+        commission_amount=rev_comm,
+        adjustment_amount=rev_net,
+        net_amount=rev_net,
+        payout_status=PayoutStatus.PENDING,
+    )
+    db.add(entry)
+    return entry
+
+
 def maybe_complete_subscription(sub: CustomerSubscription) -> bool:
     """Mark an ACTIVE subscription COMPLETED once every scheduled fulfilment reaches a terminal state."""
     if sub.status != SubscriptionStatus.ACTIVE or not sub.fulfilments:
@@ -78,7 +156,7 @@ async def materialize_fulfilment_order(
     cfg: PlatformConfig,
     actor: User | None,
 ) -> tuple[Order, list[Notification]]:
-    """Bug 2 & 4: Create a real Order linked to a paid SubscriptionFulfilment (shared by manual & auto-dispatch)."""
+    """Create a real Order linked to a paid SubscriptionFulfilment (shared by manual & auto-dispatch)."""
     if sub.payment_option == SubscriptionPaymentOption.PER_MEAL:
         order_payment_method = fulfilment.payment_method
         order_payment_status = fulfilment.payment_status
@@ -183,8 +261,10 @@ async def reconcile_failed_subscription_order(
     issue_refund: bool = True,
 ) -> tuple[bool, str | None]:
     """
-    Bugs 1 & 2: Shared reconciliation hook for any failed order linked to a SubscriptionFulfilment.
-    Returns (is_subscription_order, refund_id_if_created).
+    Shared reconciliation hook for any failed order linked to a SubscriptionFulfilment.
+    Explicit Bug 5 policy: when issue_refund=False (e.g. customer-fault undeliverable under BR-014/OQ-019
+    or staff force-cancel with issue_refund=False), no customer refund is issued and the kitchen retains
+    its upfront FULL_PLAN ledger credit for the prepared meal.
     Follows strict lock order: CustomerSubscription -> SubscriptionFulfilment.
     """
     link = (
@@ -199,7 +279,6 @@ async def reconcile_failed_subscription_order(
 
     fulfilment_id, subscription_id = link
 
-    # Lock CustomerSubscription FIRST, then SubscriptionFulfilment (deadlock-free lock order)
     sub = (
         await db.execute(
             select(CustomerSubscription)
@@ -217,7 +296,6 @@ async def reconcile_failed_subscription_order(
         )
     ).scalar_one()
 
-    # Idempotent: already reconciled
     if fulfilment.status != FulfilmentStatus.SCHEDULED:
         return True, None
 
@@ -260,7 +338,6 @@ async def reconcile_failed_subscription_order(
                     await db.flush()
                     refund_id = str(refund.id)
     else:
-        # FULL_PLAN: refund pro-rata 1/N against subscription Payment AND reverse kitchen's upfront ledger credit
         if issue_refund:
             paid_sub_pay = (
                 await db.execute(
@@ -287,40 +364,27 @@ async def reconcile_failed_subscription_order(
                     await db.flush()
                     refund_id = str(refund.id)
 
-                    orig_ledger = (
-                        await db.execute(
-                            select(KitchenLedgerEntry).where(
-                                KitchenLedgerEntry.subscription_id == sub.id,
-                                KitchenLedgerEntry.entry_type == LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
-                            )
-                        )
-                    ).scalars().first()
-                    if orig_ledger:
-                        rev_comm = -(orig_ledger.commission_amount * ratio).quantize(
-                            Decimal("0.01"), rounding=ROUND_HALF_UP
-                        )
-                        rev_net = -(orig_ledger.net_amount * ratio).quantize(
-                            Decimal("0.01"), rounding=ROUND_HALF_UP
-                        )
-                        db.add(
-                            KitchenLedgerEntry(
-                                kitchen_id=sub.kitchen_id,
-                                order_id=order.id,
-                                subscription_id=sub.id,
-                                entry_type=LedgerEntryType.ADJUSTMENT,
-                                description=(
-                                    f"Reversal for failed subscription meal — {sub.plan_title_snapshot} "
-                                    f"({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})"
-                                ),
-                                gross_amount=Decimal("0.00"),
-                                commission_amount=rev_comm,
-                                adjustment_amount=rev_net,
-                                net_amount=rev_net,
-                                payout_status=PayoutStatus.PENDING,
-                            )
-                        )
+                    await post_capped_subscription_reversal(
+                        db,
+                        sub=sub,
+                        ratio=ratio,
+                        order_id=order.id,
+                        description=(
+                            f"Reversal for failed subscription meal — {sub.plan_title_snapshot} "
+                            f"({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})"
+                        ),
+                    )
+        else:
+            # Bug 5: Explicit audit trail when customer-fault/no-refund closes a FULL_PLAN meal
+            db.add(
+                OrderEvent(
+                    order_id=order.id,
+                    status=order.status,
+                    actor_role="system",
+                    note="Subscription meal closed without refund; kitchen retains meal credit per no-refund policy",
+                )
+            )
 
-    # Refresh in-memory list entry & auto-complete subscription if all meals are now terminal
     for f in sub.fulfilments:
         if f.id == fulfilment.id:
             f.status = target_status

@@ -16,11 +16,19 @@ from app.domain.dispatch import (
     dispatch_waiting_orders,
     record_kitchen_incident,
 )
-from app.domain.geo import is_fssai_valid, ist_today
+from app.domain.geo import (
+    WEEKDAY_NAMES,
+    is_fssai_valid,
+    is_slot_ready_for_dispatch,
+    is_within_operating_hours,
+    ist_now,
+    ist_today,
+)
 from app.domain.notifications import create_notification
 from app.domain.subscriptions import (
     materialize_fulfilment_order,
     maybe_complete_subscription,
+    post_capped_subscription_reversal,
     reconcile_failed_subscription_order,
     remaining_refundable_amount,
 )
@@ -32,8 +40,6 @@ from app.models import (
     Kitchen,
     KitchenApplicationStatus,
     KitchenIncidentType,
-    KitchenLedgerEntry,
-    LedgerEntryType,
     Notification,
     NotificationCategory,
     NotificationDeliveryStatus,
@@ -43,7 +49,6 @@ from app.models import (
     Payment,
     PaymentMethod,
     PaymentStatus,
-    PayoutStatus,
     Refund,
     RefundStatus,
     SubscriptionFulfilment,
@@ -95,7 +100,7 @@ async def deliver_push_notification(ctx, notification_id: str) -> str:
 
 
 async def expire_unaccepted_order(ctx, order_id: str) -> str:
-    """FR-037 & FR-097: Auto-reject after 2 minutes, reconcile any linked subscription meal & log incident."""
+    """FR-037 & FR-097 (Bug 1): Auto-reject after 2 minutes; reconcile subscription orders without penalizing kitchen."""
     now = datetime.now(timezone.utc)
     notif_id: str | None = None
     sub_refund_id: str | None = None
@@ -112,7 +117,7 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
 
         order.status = OrderStatus.REJECTED
         order.failure_reason = "Auto-rejected: kitchen did not respond within 2 minutes"
-        _, sub_refund_id = await reconcile_failed_subscription_order(
+        is_sub_order, sub_refund_id = await reconcile_failed_subscription_order(
             db,
             order=order,
             target_status=FulfilmentStatus.MISSED,
@@ -127,14 +132,15 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
                 note=order.failure_reason + (" (subscription refund initiated)" if sub_refund_id else ""),
             )
         )
-        cfg = await get_or_create_platform_config(db)
-        await record_kitchen_incident(
-            db,
-            kitchen_id=order.kitchen_id,
-            order_id=order.id,
-            incident_type=KitchenIncidentType.ACCEPTANCE_TIMEOUT,
-            cfg=cfg,
-        )
+        if not is_sub_order:
+            cfg = await get_or_create_platform_config(db)
+            await record_kitchen_incident(
+                db,
+                kitchen_id=order.kitchen_id,
+                order_id=order.id,
+                incident_type=KitchenIncidentType.ACCEPTANCE_TIMEOUT,
+                cfg=cfg,
+            )
         notif = await create_notification(
             db,
             user_id=order.customer_id,
@@ -252,6 +258,71 @@ async def expire_unpaid_subscription(ctx, subscription_id: str) -> str:
             body="Payment was not completed in time. Your slot has been released.",
             entity_type="subscription",
             entity_id=str(sub.id),
+            is_transactional=True,
+        )
+        if notif.push_eligible:
+            notif_id = str(notif.id)
+        await db.commit()
+
+    if notif_id and ctx.get("redis"):
+        await ctx["redis"].enqueue_job("deliver_push_notification", notif_id)
+    return "expired"
+
+
+async def expire_unpaid_fulfilment(ctx, fulfilment_id: str) -> str:
+    """Expire abandoned per-meal UPI payment intents after upi_payment_seconds."""
+    now = datetime.now(timezone.utc)
+    notif_id: str | None = None
+    async with AsyncSessionLocal() as db:
+        sub_id = (
+            await db.execute(
+                select(SubscriptionFulfilment.subscription_id).where(
+                    SubscriptionFulfilment.id == uuid.UUID(fulfilment_id)
+                )
+            )
+        ).scalar_one_or_none()
+        if sub_id is None:
+            return "noop"
+
+        sub = (
+            await db.execute(
+                select(CustomerSubscription)
+                .where(CustomerSubscription.id == sub_id)
+                .with_for_update()
+            )
+        ).scalar_one()
+        fulfilment = (
+            await db.execute(
+                select(SubscriptionFulfilment)
+                .where(SubscriptionFulfilment.id == uuid.UUID(fulfilment_id))
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if not fulfilment or fulfilment.payment_status != PaymentStatus.PENDING:
+            return "noop"
+        if fulfilment.payment_deadline_at and now < fulfilment.payment_deadline_at:
+            return "not_yet_due"
+
+        fulfilment.payment_status = PaymentStatus.EXPIRED
+        pending_pays = (
+            await db.execute(
+                select(Payment).where(
+                    Payment.fulfilment_id == fulfilment.id,
+                    Payment.status == PaymentStatus.PENDING,
+                )
+            )
+        ).scalars().all()
+        for p in pending_pays:
+            p.status = PaymentStatus.EXPIRED
+
+        notif = await create_notification(
+            db,
+            user_id=sub.customer_id,
+            category=NotificationCategory.PAYMENT,
+            title=f"Meal payment expired ({fulfilment.meal_slot})",
+            body=f"UPI payment window for {fulfilment.scheduled_date.isoformat()} expired. Please retry or select COD.",
+            entity_type="subscription_fulfilment",
+            entity_id=str(fulfilment.id),
             is_transactional=True,
         )
         if notif.push_eligible:
@@ -382,9 +453,13 @@ async def process_refund(ctx, refund_id: str) -> str:
     return "completed"
 
 
-async def auto_dispatch_due_fulfilments(ctx) -> int:
-    """Bug 4: Auto-materialize today's paid subscription meals into real delivery Orders."""
-    today_ist = ist_today()
+async def auto_dispatch_due_fulfilments(ctx, *, now_ist: datetime | None = None) -> int:
+    """Bug 1: Dispatch today's paid meals ONLY inside the slot lead window when kitchen is open & within operating hours."""
+    current_ist = now_ist or ist_now()
+    today_ist = current_ist.date()
+    today_name = WEEKDAY_NAMES[today_ist.weekday()]
+    current_time_ist = current_ist.time()
+
     dispatched = 0
     defer_order_ids: list[tuple[str, int]] = []
     notif_ids: list[str] = []
@@ -403,12 +478,12 @@ async def auto_dispatch_due_fulfilments(ctx) -> int:
                     CustomerSubscription.status == SubscriptionStatus.ACTIVE,
                     Kitchen.application_status == KitchenApplicationStatus.APPROVED,
                     Kitchen.is_active.is_(True),
+                    Kitchen.is_open.is_(True),
                 )
             )
         ).all()
 
         for fid, sid in due_pairs:
-            # Lock order: CustomerSubscription -> SubscriptionFulfilment
             sub = (
                 await db.execute(
                     select(CustomerSubscription)
@@ -429,8 +504,22 @@ async def auto_dispatch_due_fulfilments(ctx) -> int:
             if not fulfilment or fulfilment.status != FulfilmentStatus.SCHEDULED or fulfilment.order_id is not None:
                 continue
 
+            # Only dispatch inside [slot_time - lead_minutes, slot_time + 60m] IST
+            if not is_slot_ready_for_dispatch(
+                fulfilment.meal_slot,
+                current_time_ist,
+                lead_minutes=cfg.subscription_dispatch_lead_minutes,
+            ):
+                continue
+
             kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == fulfilment.kitchen_id))).scalar_one()
-            if not kitchen.is_active or not is_fssai_valid(kitchen.fssai_valid_until):
+            if (
+                not kitchen.is_active
+                or not kitchen.is_open
+                or not is_fssai_valid(kitchen.fssai_valid_until)
+                or today_name not in (kitchen.operating_days or [])
+                or not is_within_operating_hours(kitchen.operating_hours, current_time_ist)
+            ):
                 continue
 
             if sub.payment_option == SubscriptionPaymentOption.PER_MEAL and fulfilment.payment_status not in (
@@ -467,7 +556,7 @@ async def auto_dispatch_due_fulfilments(ctx) -> int:
 
 
 async def resolve_missed_fulfilments(ctx) -> int:
-    """Mark past-dated SCHEDULED meals MISSED, auto-refund prepaid meals (capped) & reverse kitchen ledger."""
+    """Mark past-dated SCHEDULED meals MISSED, auto-refund prepaid meals (capped) & post capped ledger reversals."""
     today_ist = ist_today()
     refund_ids: list[str] = []
     notif_ids: list[str] = []
@@ -485,7 +574,6 @@ async def resolve_missed_fulfilments(ctx) -> int:
         ).all()
 
         for fid, sid in missed_pairs:
-            # Lock order: CustomerSubscription -> SubscriptionFulfilment
             sub = (
                 await db.execute(
                     select(CustomerSubscription)
@@ -508,6 +596,7 @@ async def resolve_missed_fulfilments(ctx) -> int:
                 continue
 
             fulfilment.status = FulfilmentStatus.MISSED
+            fulfilment.payment_deadline_at = None
             for f in sub.fulfilments:
                 if f.id == fulfilment.id:
                     f.status = FulfilmentStatus.MISSED
@@ -576,37 +665,15 @@ async def resolve_missed_fulfilments(ctx) -> int:
                         refund_ids.append(str(refund.id))
                         refund_amount = amt
 
-                        orig_ledger = (
-                            await db.execute(
-                                select(KitchenLedgerEntry).where(
-                                    KitchenLedgerEntry.subscription_id == sub.id,
-                                    KitchenLedgerEntry.entry_type == LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
-                                )
-                            )
-                        ).scalars().first()
-                        if orig_ledger:
-                            rev_comm = -(orig_ledger.commission_amount * ratio).quantize(
-                                Decimal("0.01"), rounding=ROUND_HALF_UP
-                            )
-                            rev_net = -(orig_ledger.net_amount * ratio).quantize(
-                                Decimal("0.01"), rounding=ROUND_HALF_UP
-                            )
-                            db.add(
-                                KitchenLedgerEntry(
-                                    kitchen_id=sub.kitchen_id,
-                                    subscription_id=sub.id,
-                                    entry_type=LedgerEntryType.ADJUSTMENT,
-                                    description=(
-                                        f"Reversal for missed meal — {sub.plan_title_snapshot} "
-                                        f"({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})"
-                                    ),
-                                    gross_amount=Decimal("0.00"),
-                                    commission_amount=rev_comm,
-                                    adjustment_amount=rev_net,
-                                    net_amount=rev_net,
-                                    payout_status=PayoutStatus.PENDING,
-                                )
-                            )
+                        await post_capped_subscription_reversal(
+                            db,
+                            sub=sub,
+                            ratio=ratio,
+                            description=(
+                                f"Reversal for missed meal — {sub.plan_title_snapshot} "
+                                f"({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})"
+                            ),
+                        )
 
             maybe_complete_subscription(sub)
 
@@ -637,7 +704,7 @@ async def resolve_missed_fulfilments(ctx) -> int:
 
 
 async def sweep_overdue_timers(ctx) -> dict[str, int]:
-    """NFR-004: Periodic safety net for overdue timers, waiting dispatch, auto-dispatched & missed subscription meals."""
+    """NFR-004: Periodic safety net for overdue timers, waiting dispatch, slot-windowed auto-dispatch & missed meals."""
     now = datetime.now(timezone.utc)
     async with AsyncSessionLocal() as db:
         overdue_accept_ids = [
@@ -686,12 +753,25 @@ async def sweep_overdue_timers(ctx) -> dict[str, int]:
                 )
             ).scalars().all()
         ]
+        overdue_fulfilment_pay_ids = [
+            str(fid)
+            for fid in (
+                await db.execute(
+                    select(SubscriptionFulfilment.id).where(
+                        SubscriptionFulfilment.payment_status == PaymentStatus.PENDING,
+                        SubscriptionFulfilment.payment_deadline_at.is_not(None),
+                        SubscriptionFulfilment.payment_deadline_at <= now,
+                    )
+                )
+            ).scalars().all()
+        ]
 
     counts = {
         "unaccepted_orders": 0,
         "unpaid_orders": 0,
         "delivery_offers": 0,
         "unpaid_subscriptions": 0,
+        "unpaid_fulfilments": 0,
         "waiting_orders_dispatched": 0,
         "auto_dispatched_fulfilments": 0,
         "missed_fulfilments": 0,
@@ -708,6 +788,9 @@ async def sweep_overdue_timers(ctx) -> dict[str, int]:
     for sid in overdue_sub_ids:
         if await expire_unpaid_subscription(ctx, sid) == "expired":
             counts["unpaid_subscriptions"] += 1
+    for fid in overdue_fulfilment_pay_ids:
+        if await expire_unpaid_fulfilment(ctx, fid) == "expired":
+            counts["unpaid_fulfilments"] += 1
 
     dispatch_notifs: list[Notification] = []
     async with AsyncSessionLocal() as db:
@@ -734,6 +817,7 @@ class WorkerSettings:
         expire_unaccepted_order,
         expire_unpaid_order,
         expire_unpaid_subscription,
+        expire_unpaid_fulfilment,
         expire_delivery_offer,
         process_refund,
         deliver_push_notification,

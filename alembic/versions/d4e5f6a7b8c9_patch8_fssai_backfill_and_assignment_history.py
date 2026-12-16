@@ -38,14 +38,7 @@ def upgrade() -> None:
           AND k.fssai_valid_until IS NULL;
         """
     )
-    op.execute(
-        """
-        UPDATE kitchens
-        SET fssai_valid_until = ((now() AT TIME ZONE 'Asia/Kolkata')::date + INTERVAL '90 days')::date
-        WHERE application_status = 'approved'
-          AND fssai_valid_until IS NULL;
-        """
-    )
+    
 
     # Preserve delivery assignment history on mid-run reassignment:
     # replace full unique(order_id) with partial unique index WHERE failed_at IS NULL.

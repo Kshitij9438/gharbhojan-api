@@ -175,9 +175,13 @@ async def dispatch_next_delivery_offer(
     prior_offers = (
         await db.execute(select(DeliveryOffer).where(DeliveryOffer.order_id == order.id))
     ).scalars().all()
+    failed_attempts = sum(
+        1 for o in prior_offers if o.status in (DeliveryOfferStatus.REJECTED, DeliveryOfferStatus.EXPIRED)
+    )
     attempt_num = len(prior_offers) + 1
 
-    if attempt_num > cfg.max_delivery_offer_attempts:
+    # Accepted offers from partners later suspended do not penalize the auto-dispatch retry budget
+    if failed_attempts >= cfg.max_delivery_offer_attempts:
         msg = (
             f"Auto-dispatch reached max {cfg.max_delivery_offer_attempts} attempts for {order.order_code} "
             "— requires manual admin assignment"

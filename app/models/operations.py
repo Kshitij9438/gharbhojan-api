@@ -156,6 +156,9 @@ class SubscriptionFulfilment(UUIDTimestampMixin, Base):
         server_default="unselected",
         nullable=False,
     )
+    payment_deadline_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     order_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("orders.id", ondelete="SET NULL"),

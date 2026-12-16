@@ -1,10 +1,10 @@
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 import uuid
 
 from sqlalchemy import select
 
-from app.domain.geo import ist_today
+from app.domain.geo import IST, ist_today
 from app.models import DeliveryAssignment, Kitchen, OrderStatus, SubscriptionStatus
 from app.workers.tasks import auto_dispatch_due_fulfilments
 from tests.conftest import sign_upi_webhook
@@ -51,7 +51,7 @@ async def test_failed_subscription_order_reconciles_refunds_and_reverses_ledger(
     raw, h = sign_upi_webhook({"provider_reference": sub["payment_reference"], "status": "succeeded", "amount": "2000.00"})
     await client.post("/webhooks/upi", content=raw, headers=h)
 
-    # Bug 4: Kitchen lists today's fulfilments with redacted area and sees can_dispatch=True
+    # Kitchen lists today's fulfilments with redacted area and sees can_dispatch=True
     kit_list = (await client.get("/subscriptions/kitchen/fulfilments", headers=kit_h)).json()
     assert len(kit_list) == 1
     assert kit_list[0]["can_dispatch"] is True
@@ -82,7 +82,7 @@ async def test_failed_subscription_order_reconciles_refunds_and_reverses_ledger(
 
 
 async def test_manual_acceptance_subscription_mode_and_auto_dispatch_cron(client, seed_base, fake_arq):
-    """Bugs 3 & 4: subscription_auto_confirm=False accepts directly to PAYMENT_CONFIRMED; auto-dispatch cron works."""
+    """subscription_auto_confirm=False accepts directly to PAYMENT_CONFIRMED; auto-dispatch cron works in slot window."""
     adm_h, cust_h, kit_h, dp_h = (
         seed_base["admin_h"],
         seed_base["cust_h"],
@@ -125,8 +125,9 @@ async def test_manual_acceptance_subscription_mode_and_auto_dispatch_cron(client
     raw, h = sign_upi_webhook({"provider_reference": sub["payment_reference"], "status": "succeeded", "amount": "150.00"})
     await client.post("/webhooks/upi", content=raw, headers=h)
 
-    # Morning cron auto-dispatches today's paid meal -> WAITING_ACCEPTANCE
-    dispatched = await auto_dispatch_due_fulfilments({"redis": fake_arq})
+    # Cron runs during the Lunch lead window (11:45 AM IST) -> auto-dispatches into WAITING_ACCEPTANCE
+    lunch_dispatch_time = datetime.combine(ist_today(), time(11, 45), tzinfo=IST)
+    dispatched = await auto_dispatch_due_fulfilments({"redis": fake_arq}, now_ist=lunch_dispatch_time)
     assert dispatched == 1
 
     mine = (await client.get("/subscriptions/mine", headers=cust_h)).json()[0]
@@ -136,7 +137,7 @@ async def test_manual_acceptance_subscription_mode_and_auto_dispatch_cron(client
     ord_before = (await client.get(f"/orders/{order_id}", headers=kit_h)).json()
     assert ord_before["status"] == OrderStatus.WAITING_ACCEPTANCE.value
 
-    # Bug 3: Kitchen accepts -> straight to PAYMENT_CONFIRMED (NO payment_pending, NO payment_deadline_at)
+    # Kitchen accepts -> straight to PAYMENT_CONFIRMED (NO payment_pending, NO payment_deadline_at)
     acc = (await client.post(f"/orders/{order_id}/kitchen/accept", headers=kit_h)).json()
     assert acc["status"] == OrderStatus.PAYMENT_CONFIRMED.value
     assert acc["payment_deadline_at"] is None
@@ -157,7 +158,7 @@ async def test_manual_acceptance_subscription_mode_and_auto_dispatch_cron(client
 async def test_operating_hours_validation_fail_closed_and_assignment_history_preserved(
     client, seed_base, db_session, fake_arq
 ):
-    """Bug 6 + assignment history preservation: bad hours/empty days rejected; suspended partner assignment kept in DB."""
+    """Bad hours/empty days rejected; suspended partner assignment kept in DB."""
     adm_h, cust_h, kit_h, dp_h = (
         seed_base["admin_h"],
         seed_base["cust_h"],
@@ -165,7 +166,7 @@ async def test_operating_hours_validation_fail_closed_and_assignment_history_pre
         seed_base["dp_h"],
     )
 
-    # Bug 6: Invalid operating_hours or empty operating_days rejected (422)
+    # Invalid operating_hours or empty operating_days rejected (422)
     assert (await client.patch("/kitchen/ops", headers=kit_h, json={"operating_hours": "whenever"})).status_code == 422
     assert (await client.patch("/kitchen/ops", headers=kit_h, json={"operating_days": []})).status_code == 422
 
