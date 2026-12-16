@@ -2,7 +2,7 @@ from datetime import date, datetime
 from decimal import Decimal
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models import AccountStatus, DocumentType, FoodCategory, KitchenApplicationStatus, UserRole
 
@@ -112,6 +112,11 @@ class DocumentUploadRequest(BaseModel):
     metadata_category: str | None = None
     valid_until: date | None = None
 
+    @model_validator(mode="after")
+    def require_fssai_expiry(self):
+        if self.doc_type == DocumentType.FSSAI_LICENCE and self.valid_until is None:
+            raise ValueError("valid_until is required for fssai_licence documents")
+        return self
 
 class ApplicationDecisionRequest(BaseModel):
     status: KitchenApplicationStatus
@@ -123,6 +128,7 @@ class KitchenOpsUpdate(BaseModel):
     operating_hours: str | None = None
     meal_slots: list[str] | None = None
     daily_capacity: int | None = Field(default=None, ge=1, le=500)
+    operating_days: list[str] | None = None
 
 
 class MenuItemCreate(BaseModel):

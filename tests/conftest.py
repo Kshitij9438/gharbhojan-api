@@ -1,5 +1,5 @@
 from collections.abc import AsyncGenerator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import hmac
@@ -17,6 +17,7 @@ from sqlalchemy.pool import NullPool
 from app.core.config import settings
 from app.core.database import Base, get_db
 from app.core.security import create_access_token, hash_password
+from app.domain.geo import ist_today
 from app.main import app as fastapi_app
 from app.models import (
     CustomerAddress,
@@ -112,7 +113,6 @@ async def prepare_test_database():
 
 @pytest.fixture(autouse=True)
 async def clean_tables(monkeypatch):
-    # Ensure both API handlers and arq worker functions hit the isolated test DB
     monkeypatch.setattr(worker_tasks, "AsyncSessionLocal", TestSessionLocal)
 
     table_names = ", ".join(f'"{t.name}"' for t in reversed(Base.metadata.sorted_tables))
@@ -231,9 +231,12 @@ async def seed_base(db_session: AsyncSession) -> dict:
         application_status=KitchenApplicationStatus.APPROVED,
         is_active=True,
         is_open=True,
+        operating_days=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+        operating_hours="12:00 AM - 11:59 PM",
         daily_capacity=30,
         fssai_number="DEMO-FSSAI-21226009001421",
         fssai_category="Registration",
+        fssai_valid_until=ist_today() + timedelta(days=365),
         rating_avg=Decimal("4.90"),
         review_count=10,
     )

@@ -11,8 +11,17 @@ from sqlalchemy.orm import selectinload
 from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
+from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import dispatch_next_delivery_offer, record_kitchen_incident
-from app.domain.geo import haversine_km, is_fssai_valid, ist_today
+from app.domain.geo import (
+    WEEKDAY_NAMES,
+    haversine_km,
+    is_fssai_valid,
+    is_within_operating_hours,
+    ist_now,
+    ist_today,
+    match_meal_slot,
+)
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.domain.order_machine import (
     DomainRuleError,
@@ -45,7 +54,6 @@ from app.models import (
     Payment,
     PaymentMethod,
     PaymentStatus,
-    PlatformConfig,
     Refund,
     User,
     UserRole,
@@ -79,16 +87,6 @@ def _serialize_order(
             "pincode": snap.get("pincode"),
         }
     return out
-
-
-async def _get_config(db: AsyncSession) -> PlatformConfig:
-    cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
-    if cfg:
-        return cfg
-    cfg = PlatformConfig(key="default")
-    db.add(cfg)
-    await db.flush()
-    return cfg
 
 
 async def _load_order(db: AsyncSession, order_id: uuid.UUID, *, for_update: bool = False) -> Order:
@@ -172,6 +170,27 @@ async def place_order(
     if body.order_type == OrderType.IMMEDIATE and not kitchen.is_open:
         raise HTTPException(status_code=400, detail="Kitchen is currently closed for immediate orders")
 
+    # FR-016, FR-019, FR-034: Validate operating days, operating hours, and meal slots
+    service_day = WEEKDAY_NAMES[service_date.weekday()]
+    if kitchen.operating_days and service_day not in kitchen.operating_days:
+        raise HTTPException(status_code=400, detail=f"Kitchen does not operate on {service_day}")
+    if body.order_type == OrderType.IMMEDIATE and not is_within_operating_hours(
+        kitchen.operating_hours, ist_now().time()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Kitchen is outside operating hours ({kitchen.operating_hours})",
+        )
+
+    matched_slot: str | None = None
+    if body.order_type != OrderType.IMMEDIATE:
+        matched_slot = match_meal_slot(body.scheduled_slot or "", kitchen.meal_slots)
+        if matched_slot is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Slot '{body.scheduled_slot}' is not supported by this kitchen (available: {kitchen.meal_slots})",
+            )
+
     dist = haversine_km(float(addr.latitude), float(addr.longitude), float(kitchen.latitude), float(kitchen.longitude))
     if dist > float(locality.service_radius_km):
         raise HTTPException(status_code=400, detail="Delivery address is outside this kitchen's serviceable area")
@@ -193,7 +212,7 @@ async def place_order(
             detail=f"Kitchen has reached its daily order capacity for {service_date.isoformat()}",
         )
 
-    # 4. Validate single-kitchen items, availability & order-type publication (FR-018, FR-019, FR-029)
+    # 4. Validate single-kitchen items, availability, order-type & slot publication (FR-018, FR-019, FR-029)
     requested_ids = {item.menu_item_id for item in body.items}
     menu_rows = (
         await db.execute(
@@ -217,6 +236,11 @@ async def place_order(
             raise HTTPException(status_code=400, detail=f"Item '{m.name}' is currently unavailable")
         if body.order_type.value not in m.allowed_order_types:
             raise HTTPException(status_code=400, detail=f"Item '{m.name}' is not available for {body.order_type.value} orders")
+        if matched_slot is not None and m.meal_slots and matched_slot not in m.meal_slots:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Item '{m.name}' is not available for the '{matched_slot}' meal slot",
+            )
         subtotal += m.price * line.quantity
         max_prep = max(max_prep, m.prep_time_mins)
         order_items.append(
@@ -229,7 +253,7 @@ async def place_order(
             )
         )
 
-    cfg = await _get_config(db)
+    cfg = await get_or_create_platform_config(db)
     dist_dec = Decimal(str(dist)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     delivery_fee = (locality.base_delivery_fee + (dist_dec * locality.per_km_delivery_fee)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
@@ -340,7 +364,6 @@ async def list_orders(
     rows = (await db.execute(stmt)).scalars().all()
     result = [_serialize_order(o, user.role, has_accepted_assignment=has_accepted_assignment) for o in rows]
 
-    # FR-078: Audit support staff access to order listings
     if user.role == UserRole.SUPPORT:
         record_audit(
             db,
@@ -391,7 +414,6 @@ async def get_order(
 
     result = _serialize_order(order, user.role, has_accepted_assignment=has_accepted_assignment)
 
-    # FR-078: Audit support staff viewing an individual order
     if user.role == UserRole.SUPPORT:
         record_audit(
             db,
@@ -472,7 +494,7 @@ async def accept_order(
 ):
     order = await _load_order(db, order_id, for_update=True)
     await _assert_kitchen_owns_order(db, owner, order)
-    cfg = await _get_config(db)
+    cfg = await get_or_create_platform_config(db)
 
     try:
         kitchen_accept(order, cfg, utcnow())
@@ -587,7 +609,7 @@ async def select_payment_method(
             await db.commit()
         raise
 
-    cfg = await _get_config(db)
+    cfg = await get_or_create_platform_config(db)
     provider_ref: str | None = None
     notifs: list[Notification] = []
 
@@ -771,7 +793,7 @@ async def mark_ready_for_pickup(
             note="Meal packed and ready for delivery pickup",
         )
     )
-    cfg = await _get_config(db)
+    cfg = await get_or_create_platform_config(db)
     notifs: list[Notification] = []
     await dispatch_next_delivery_offer(
         db,
@@ -833,7 +855,7 @@ async def kitchen_cancel_after_accept(
             + (" (full refund initiated)" if needs_refund else ""),
         )
     )
-    cfg = await _get_config(db)
+    cfg = await get_or_create_platform_config(db)
     await record_kitchen_incident(
         db,
         kitchen_id=order.kitchen_id,

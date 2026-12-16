@@ -1,5 +1,7 @@
+from datetime import timedelta
 from decimal import Decimal
 
+from app.domain.geo import ist_today
 from tests.conftest import sign_upi_webhook
 
 
@@ -35,7 +37,7 @@ async def test_admin_onboarding_guards_doc_review_config_and_users(client, seed_
         )
     ).json()
 
-    # Bug 8: Approving DRAFT or reinstating unapproved kitchen blocked
+    # Approving DRAFT or reinstating unapproved kitchen blocked
     assert (
         await client.post(
             f"/admin/kitchen-applications/{draft['id']}/decision",
@@ -50,14 +52,18 @@ async def test_admin_onboarding_guards_doc_review_config_and_users(client, seed_
         )
     ).status_code == 409
 
-    # Attach 4 docs, submit, reject one doc -> approval blocked (422)
+    # Attach 4 docs (with required valid_until on fssai_licence), submit, reject one doc -> blocked (422)
+    next_year = (ist_today() + timedelta(days=365)).isoformat()
     doc_ids = {}
     for dt in ("identity_proof", "address_proof", "fssai_licence", "kitchen_photo"):
+        payload = {"doc_type": dt, "file_key": f"docs/{dt}.jpg"}
+        if dt == "fssai_licence":
+            payload["valid_until"] = next_year
         doc = (
             await client.post(
                 "/kitchen/application/documents",
                 headers=new_kit_h,
-                json={"doc_type": dt, "file_key": f"docs/{dt}.jpg"},
+                json=payload,
             )
         ).json()
         doc_ids[dt] = doc["id"]
@@ -79,7 +85,7 @@ async def test_admin_onboarding_guards_doc_review_config_and_users(client, seed_
         )
     ).status_code == 422
 
-    # Verify FSSAI -> still blocked (422) while other 3 docs remain pending (Item 7)
+    # Verify FSSAI -> still blocked (422) while other 3 docs remain pending
     await client.post(
         f"/admin/documents/{doc_ids['fssai_licence']}/review",
         headers=adm_h,
@@ -93,7 +99,7 @@ async def test_admin_onboarding_guards_doc_review_config_and_users(client, seed_
         )
     ).status_code == 422
 
-    # Verify remaining 3 docs -> approval succeeds
+    # Verify remaining 3 docs -> approval succeeds and syncs fssai_valid_until onto kitchen
     for dt in ("identity_proof", "address_proof", "kitchen_photo"):
         await client.post(
             f"/admin/documents/{doc_ids[dt]}/review",

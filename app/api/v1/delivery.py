@@ -9,13 +9,16 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
 from app.core.security import require_roles
+from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import dispatch_next_delivery_offer, dispatch_waiting_orders
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
+    CustomerSubscription,
     DeliveryAssignment,
     DeliveryOffer,
     DeliveryOfferStatus,
     DeliveryPartnerProfile,
+    FulfilmentStatus,
     Kitchen,
     KitchenLedgerEntry,
     LedgerEntryType,
@@ -24,10 +27,12 @@ from app.models import (
     Order,
     OrderEvent,
     OrderStatus,
+    Payment,
     PaymentMethod,
     PaymentStatus,
     PayoutStatus,
-    PlatformConfig,
+    SubscriptionFulfilment,
+    SubscriptionPaymentOption,
     User,
     UserRole,
 )
@@ -35,16 +40,6 @@ from app.schemas.bridges import ActiveDeliveryOut, DeliveryPartnerMeOut
 from app.schemas.slice3 import DeliveryFailureReport, DeliveryOfferOut, PartnerAvailabilityUpdate
 
 router = APIRouter(prefix="/delivery", tags=["delivery"])
-
-
-async def _get_config(db: AsyncSession) -> PlatformConfig:
-    cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
-    if cfg:
-        return cfg
-    cfg = PlatformConfig(key="default")
-    db.add(cfg)
-    await db.flush()
-    return cfg
 
 
 @router.patch("/availability")
@@ -70,7 +65,7 @@ async def set_availability(
     dispatched = 0
     notifs: list[Notification] = []
     if profile.is_online:
-        cfg = await _get_config(db)
+        cfg = await get_or_create_platform_config(db)
         dispatched = await dispatch_waiting_orders(
             db,
             cfg=cfg,
@@ -217,7 +212,7 @@ async def reject_offer(
     offer.responded_at = datetime.now(timezone.utc)
 
     order = (await db.execute(select(Order).where(Order.id == offer.order_id).with_for_update())).scalar_one()
-    cfg = await _get_config(db)
+    cfg = await get_or_create_platform_config(db)
 
     notifs: list[Notification] = []
     await dispatch_next_delivery_offer(
@@ -322,23 +317,81 @@ async def mark_delivered(
             note="Delivered to customer",
         )
     )
-    commission = (order.subtotal * order.commission_rate_snapshot).quantize(
-        Decimal("0.01"), rounding=ROUND_HALF_UP
-    )
-    net_earning = (order.subtotal - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    db.add(
-        KitchenLedgerEntry(
-            kitchen_id=order.kitchen_id,
-            order_id=order.id,
-            entry_type=LedgerEntryType.ORDER_PAYOUT,
-            description=f"Completed order {order.order_code}",
-            gross_amount=order.subtotal,
-            commission_amount=commission,
-            adjustment_amount=Decimal("0.00"),
-            net_amount=net_earning,
-            payout_status=PayoutStatus.PENDING,
+
+    # Bug 2: Complete linked subscription fulfilment without double-crediting FULL_PLAN
+    linked_fulfilment = (
+        await db.execute(
+            select(SubscriptionFulfilment)
+            .where(SubscriptionFulfilment.order_id == order.id)
+            .with_for_update()
         )
-    )
+    ).scalar_one_or_none()
+
+    if linked_fulfilment is not None:
+        linked_fulfilment.status = FulfilmentStatus.DELIVERED
+        sub = (
+            await db.execute(
+                select(CustomerSubscription)
+                .where(CustomerSubscription.id == linked_fulfilment.subscription_id)
+                .with_for_update()
+            )
+        ).scalar_one()
+
+        if sub.payment_option == SubscriptionPaymentOption.PER_MEAL:
+            if order.payment_method == PaymentMethod.COD:
+                linked_fulfilment.payment_status = PaymentStatus.PAID
+                cod_pay = (
+                    await db.execute(
+                        select(Payment).where(
+                            Payment.fulfilment_id == linked_fulfilment.id,
+                            Payment.method == PaymentMethod.COD,
+                        )
+                    )
+                ).scalars().first()
+                if cod_pay:
+                    cod_pay.status = PaymentStatus.PAID
+                    cod_pay.verified_at = now
+
+            commission = (order.subtotal * order.commission_rate_snapshot).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            net_earning = (order.subtotal - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            db.add(
+                KitchenLedgerEntry(
+                    kitchen_id=order.kitchen_id,
+                    order_id=order.id,
+                    subscription_id=sub.id,
+                    entry_type=LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
+                    description=(
+                        f"Per-meal subscription delivery — {sub.plan_title_snapshot} "
+                        f"({linked_fulfilment.scheduled_date} {linked_fulfilment.meal_slot})"
+                    ),
+                    gross_amount=order.subtotal,
+                    commission_amount=commission,
+                    adjustment_amount=Decimal("0.00"),
+                    net_amount=net_earning,
+                    payout_status=PayoutStatus.PENDING,
+                )
+            )
+    else:
+        commission = (order.subtotal * order.commission_rate_snapshot).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        net_earning = (order.subtotal - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        db.add(
+            KitchenLedgerEntry(
+                kitchen_id=order.kitchen_id,
+                order_id=order.id,
+                entry_type=LedgerEntryType.ORDER_PAYOUT,
+                description=f"Completed order {order.order_code}",
+                gross_amount=order.subtotal,
+                commission_amount=commission,
+                adjustment_amount=Decimal("0.00"),
+                net_amount=net_earning,
+                payout_status=PayoutStatus.PENDING,
+            )
+        )
+
     notif = await create_notification(
         db,
         user_id=order.customer_id,
@@ -353,7 +406,7 @@ async def mark_delivered(
 
     notifs: list[Notification] = [notif]
     if profile.is_online:
-        cfg = await _get_config(db)
+        cfg = await get_or_create_platform_config(db)
         await dispatch_waiting_orders(
             db,
             cfg=cfg,
@@ -421,7 +474,7 @@ async def report_undeliverable(
         await db.execute(select(DeliveryPartnerProfile).where(DeliveryPartnerProfile.user_id == partner.id))
     ).scalar_one_or_none()
     if profile and profile.is_online:
-        cfg = await _get_config(db)
+        cfg = await get_or_create_platform_config(db)
         await dispatch_waiting_orders(
             db,
             cfg=cfg,

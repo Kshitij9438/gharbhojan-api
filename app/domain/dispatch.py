@@ -24,6 +24,7 @@ from app.models import (
     OrderStatus,
     PlatformConfig,
     User,
+    UserRole,
 )
 
 
@@ -103,6 +104,46 @@ async def get_penalized_kitchen_ids(
     ).all()
     return {kid for kid, created_at in rows if created_at >= cutoffs[kid]}
 
+
+async def _notify_admins_escalation(
+    db: AsyncSession,
+    *,
+    order: Order,
+    reason: str,
+    out_notifications: list[Notification] | None = None,
+) -> None:
+    """Bug 6 & FR-060: Alert active admins once per order when auto-dispatch needs manual intervention."""
+    already_sent = (
+        await db.execute(
+            select(Notification.id).where(
+                Notification.entity_type == "delivery_escalation",
+                Notification.entity_id == str(order.id),
+            )
+        )
+    ).scalars().first()
+    if already_sent:
+        return
+
+    admin_ids = (
+        await db.execute(
+            select(User.id).where(User.role == UserRole.ADMIN, User.status == AccountStatus.ACTIVE)
+        )
+    ).scalars().all()
+    for admin_id in admin_ids:
+        notif = await create_notification(
+            db,
+            user_id=admin_id,
+            category=NotificationCategory.DELIVERY,
+            title=f"Delivery escalation: {order.order_code}",
+            body=reason,
+            entity_type="delivery_escalation",
+            entity_id=str(order.id),
+            is_transactional=True,
+        )
+        if out_notifications is not None:
+            out_notifications.append(notif)
+
+
 async def dispatch_next_delivery_offer(
     db: AsyncSession,
     *,
@@ -112,7 +153,7 @@ async def dispatch_next_delivery_offer(
     log_escalation: bool = True,
     out_notifications: list[Notification] | None = None,
 ) -> DeliveryOffer | None:
-    """FR-058, FR-060, FR-091: Offer assignment to nearest eligible online partner and notify them."""
+    """FR-058, FR-060, FR-091 (Bug 6): Offer to nearest eligible partner; retry expired partners up to limit; alert admins on stall."""
     if order.status != OrderStatus.READY_FOR_PICKUP:
         return None
 
@@ -134,8 +175,20 @@ async def dispatch_next_delivery_offer(
     prior_offers = (
         await db.execute(select(DeliveryOffer).where(DeliveryOffer.order_id == order.id))
     ).scalars().all()
-    tried_partner_ids = {o.partner_id for o in prior_offers}
     attempt_num = len(prior_offers) + 1
+
+    if attempt_num > cfg.max_delivery_offer_attempts:
+        msg = (
+            f"Auto-dispatch reached max {cfg.max_delivery_offer_attempts} attempts for {order.order_code} "
+            "— requires manual admin assignment"
+        )
+        if log_escalation:
+            db.add(OrderEvent(order_id=order.id, status=OrderStatus.READY_FOR_PICKUP, actor_role="system", note=msg))
+        await _notify_admins_escalation(db, order=order, reason=msg, out_notifications=out_notifications)
+        return None
+
+    tried_partner_ids = {o.partner_id for o in prior_offers}
+    rejected_partner_ids = {o.partner_id for o in prior_offers if o.status == DeliveryOfferStatus.REJECTED}
 
     busy_partner_ids = set(
         (
@@ -159,9 +212,11 @@ async def dispatch_next_delivery_offer(
         )
     ).all()
 
-    eligible: list[tuple[float, DeliveryPartnerProfile]] = []
+    fresh_eligible: list[tuple[float, DeliveryPartnerProfile]] = []
+    retry_eligible: list[tuple[float, DeliveryPartnerProfile]] = []
+
     for profile, _user in candidates:
-        if profile.user_id in tried_partner_ids or profile.user_id in busy_partner_ids:
+        if profile.user_id in busy_partner_ids or profile.user_id in rejected_partner_ids:
             continue
         dist = haversine_km(
             float(profile.current_lat),
@@ -169,25 +224,24 @@ async def dispatch_next_delivery_offer(
             float(kitchen.latitude),
             float(kitchen.longitude),
         )
-        eligible.append((dist, profile))
+        if profile.user_id not in tried_partner_ids:
+            fresh_eligible.append((dist, profile))
+        else:
+            # Partner's prior offer expired rather than being explicitly rejected — eligible for retry round
+            retry_eligible.append((dist, profile))
 
+    eligible = fresh_eligible or retry_eligible
     if not eligible:
+        msg = f"No eligible online delivery partner available for {order.order_code} — queued for retry / admin intervention"
         if log_escalation:
-            db.add(
-                OrderEvent(
-                    order_id=order.id,
-                    status=OrderStatus.READY_FOR_PICKUP,
-                    actor_role="system",
-                    note="No eligible online delivery partner available — queued for retry / admin intervention",
-                )
-            )
+            db.add(OrderEvent(order_id=order.id, status=OrderStatus.READY_FOR_PICKUP, actor_role="system", note=msg))
+        await _notify_admins_escalation(db, order=order, reason=msg, out_notifications=out_notifications)
         return None
 
     eligible.sort(key=lambda pair: pair[0])
     nearest_dist, chosen_profile = eligible[0]
     dist_dec = Decimal(str(nearest_dist)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
-    # NFR-016: Use admin-configured payout rates instead of hardcoded constants
     payout = (cfg.delivery_base_payout + (order.distance_km * cfg.delivery_per_km_payout)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
@@ -213,7 +267,6 @@ async def dispatch_next_delivery_offer(
         )
     )
 
-    # FR-091: Transactional alert to delivery partner with payout and response window
     partner_notif = await create_notification(
         db,
         user_id=chosen_profile.user_id,

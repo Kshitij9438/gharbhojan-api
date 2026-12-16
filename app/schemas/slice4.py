@@ -82,6 +82,7 @@ class FulfilmentOut(ORMBase):
     status: FulfilmentStatus
     payment_method: PaymentMethod | None = None
     payment_status: PaymentStatus = PaymentStatus.UNSELECTED
+    order_id: uuid.UUID | None = None
 
 
 

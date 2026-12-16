@@ -10,11 +10,16 @@ from sqlalchemy.orm import selectinload
 from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import hash_password, require_roles
+from app.domain.config import get_or_create_platform_config
+from app.domain.dispatch import dispatch_next_delivery_offer
 from app.domain.geo import is_fssai_valid
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
     AccountStatus,
     AuditLog,
+    DeliveryAssignment,
+    DeliveryOffer,
+    DeliveryOfferStatus,
     DeliveryPartnerProfile,
     DocumentType,
     DocumentVerificationStatus,
@@ -23,10 +28,12 @@ from app.models import (
     KitchenApplicationStatus,
     KitchenLedgerEntry,
     Locality,
+    Notification,
     NotificationCategory,
     Order,
+    OrderEvent,
+    OrderStatus,
     PayoutStatus,
-    PlatformConfig,
     Refund,
     RefundStatus,
     SupportTicket,
@@ -80,16 +87,6 @@ ALLOWED_ADMIN_DECISIONS: dict[KitchenApplicationStatus, set[KitchenApplicationSt
         KitchenApplicationStatus.REJECTED,
     },
 }
-
-
-async def _get_or_create_config(db: AsyncSession) -> PlatformConfig:
-    cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
-    if cfg:
-        return cfg
-    cfg = PlatformConfig(key="default")
-    db.add(cfg)
-    await db.flush()
-    return cfg
 
 
 # --- Operational Dashboard with Date & Locality Filters (FR-079) ---
@@ -165,7 +162,7 @@ async def get_platform_config(
     _: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    cfg = await _get_or_create_config(db)
+    cfg = await get_or_create_platform_config(db)
     await db.commit()
     return cfg
 
@@ -176,7 +173,7 @@ async def update_platform_config(
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    cfg = await _get_or_create_config(db)
+    cfg = await get_or_create_platform_config(db)
     updates = body.model_dump(exclude={"reason"}, exclude_none=True)
     if not updates:
         raise HTTPException(status_code=400, detail="No configuration fields provided to update")
@@ -353,10 +350,11 @@ async def list_users(
 async def update_user_status(
     user_id: uuid.UUID,
     body: UserStatusUpdateRequest,
+    request: Request,
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-083 (Item 9): Suspend/deactivate user and cascade to partner availability or owned kitchen."""
+    """FR-083 (Bug 8): Cascade suspension to kitchen or active delivery offers/assignments."""
     if user_id == admin.id and body.status != AccountStatus.ACTIVE:
         raise HTTPException(status_code=400, detail="Admin cannot suspend or deactivate their own account")
 
@@ -367,6 +365,8 @@ async def update_user_status(
     old_status = target.status
     target.status = body.status
     audit_details: dict[str, str] = {"old_status": old_status.value, "new_status": body.status.value}
+    notifs: list[Notification] = []
+    now = datetime.now(timezone.utc)
 
     if target.role == UserRole.DELIVERY and body.status != AccountStatus.ACTIVE:
         profile = (
@@ -374,6 +374,91 @@ async def update_user_status(
         ).scalar_one_or_none()
         if profile:
             profile.is_online = False
+
+        cfg = await get_or_create_platform_config(db)
+
+        pending_offers = (
+            await db.execute(
+                select(DeliveryOffer)
+                .where(
+                    DeliveryOffer.partner_id == target.id,
+                    DeliveryOffer.status == DeliveryOfferStatus.PENDING,
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+        for offer in pending_offers:
+            offer.status = DeliveryOfferStatus.EXPIRED
+            offer.responded_at = now
+            o_row = (
+                await db.execute(select(Order).where(Order.id == offer.order_id).with_for_update())
+            ).scalar_one_or_none()
+            if o_row and o_row.status == OrderStatus.READY_FOR_PICKUP:
+                await dispatch_next_delivery_offer(
+                    db, order=o_row, cfg=cfg, arq_pool=request.app.state.arq, out_notifications=notifs
+                )
+
+        active_assignments = (
+            await db.execute(
+                select(DeliveryAssignment)
+                .where(
+                    DeliveryAssignment.partner_id == target.id,
+                    DeliveryAssignment.delivered_at.is_(None),
+                    DeliveryAssignment.failed_at.is_(None),
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+        for assignment in active_assignments:
+            order = (
+                await db.execute(select(Order).where(Order.id == assignment.order_id).with_for_update())
+            ).scalar_one()
+
+            if order.status == OrderStatus.PARTNER_ASSIGNED:
+                # Delete un-picked-up assignment so unique(order_id) allows reassignment to another partner
+                await db.delete(assignment)
+                await db.flush()
+                order.status = OrderStatus.READY_FOR_PICKUP
+                db.add(
+                    OrderEvent(
+                        order_id=order.id,
+                        status=OrderStatus.READY_FOR_PICKUP,
+                        actor_id=admin.id,
+                        actor_role=admin.role.value,
+                        note=f"Assigned partner {body.status.value} before pickup; re-queued for dispatch",
+                    )
+                )
+                await dispatch_next_delivery_offer(
+                    db, order=order, cfg=cfg, arq_pool=request.app.state.arq, out_notifications=notifs
+                )
+                audit_details["requeued_order_id"] = str(order.id)
+            elif order.status == OrderStatus.PICKED_UP:
+                assignment.failed_at = now
+                assignment.failure_reason = f"Delivery partner {body.status.value}: {body.reason}"
+                order.status = OrderStatus.UNDELIVERABLE
+                order.failure_reason = f"Assigned delivery partner {body.status.value} mid-delivery: {body.reason}"
+                db.add(
+                    OrderEvent(
+                        order_id=order.id,
+                        status=OrderStatus.UNDELIVERABLE,
+                        actor_id=admin.id,
+                        actor_role=admin.role.value,
+                        note=f"Order escalated to undeliverable after partner {body.status.value} mid-delivery",
+                    )
+                )
+                notifs.append(
+                    await create_notification(
+                        db,
+                        user_id=order.customer_id,
+                        category=NotificationCategory.DELIVERY,
+                        title=f"Delivery update on {order.order_code}",
+                        body="There was an operational issue with your delivery. Support is reviewing your order.",
+                        entity_type="order",
+                        entity_id=str(order.id),
+                        is_transactional=True,
+                    )
+                )
+                audit_details["escalated_order_id"] = str(order.id)
 
     if target.role == UserRole.KITCHEN and body.status != AccountStatus.ACTIVE:
         kitchen = (
@@ -394,6 +479,7 @@ async def update_user_status(
         details=audit_details,
     )
     await db.commit()
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
     await db.refresh(target)
     return target
 
@@ -493,7 +579,6 @@ async def decide_kitchen_application(
     ).scalar_one()
 
     if body.status == KitchenApplicationStatus.APPROVED:
-        # Item 7: ALL 4 mandatory documents must be explicitly VERIFIED
         docs = (
             await db.execute(
                 select(VerificationDocument).where(
@@ -514,15 +599,20 @@ async def decide_kitchen_application(
                 ),
             )
 
-        # Item 7 (NFR-018): Reject approval if FSSAI validity date is expired
+        # Bug 7 (NFR-018): Require non-null, non-expired FSSAI validity date and sync onto Kitchen
         fssai_docs = [
             d for d in docs
             if d.doc_type == DocumentType.FSSAI_LICENCE
             and d.verification_status == DocumentVerificationStatus.VERIFIED
         ]
-        if not is_fssai_valid(kitchen.fssai_valid_until) or any(
-            not is_fssai_valid(d.valid_until) for d in fssai_docs
-        ):
+        if not fssai_docs or any(not is_fssai_valid(d.valid_until) for d in fssai_docs):
+            raise HTTPException(
+                status_code=422,
+                detail="Cannot approve kitchen without a valid, non-expired FSSAI licence date",
+            )
+        if kitchen.fssai_valid_until is None:
+            kitchen.fssai_valid_until = max(d.valid_until for d in fssai_docs if d.valid_until is not None)
+        if not is_fssai_valid(kitchen.fssai_valid_until):
             raise HTTPException(
                 status_code=422,
                 detail="Cannot approve kitchen with an expired FSSAI registration/licence",
@@ -594,7 +684,6 @@ async def suspend_or_reinstate_kitchen(
                 status_code=422,
                 detail="Cannot reinstate kitchen with an expired FSSAI licence",
             )
-        # Item 10: Reset reliability penalty window on admin reinstatement
         kitchen.penalty_reset_at = datetime.now(timezone.utc)
 
     kitchen.is_active = is_active
@@ -646,7 +735,6 @@ async def list_kitchen_applications(
             submitted_at=app_rec.submitted_at,
             review_note=app_rec.review_note,
             decided_at=app_rec.decided_at,
-            # Item 8 (FR-012): Summary only; no file_key or document_number leaked here
             documents=[VerificationDocSummaryOut.model_validate(d) for d in app_rec.documents],
         )
         for app_rec, kitchen, owner in rows

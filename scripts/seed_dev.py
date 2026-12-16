@@ -1,25 +1,33 @@
 import asyncio
+from datetime import timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
 
 from app.core.database import AsyncSessionLocal
 from app.core.security import hash_password
+from app.domain.geo import ist_today
 from app.models import (
+    DeliveryPartnerProfile,
     FoodCategory,
     Kitchen,
     KitchenApplication,
     KitchenApplicationStatus,
     Locality,
     MenuItem,
+    PlatformConfig,
     User,
     UserRole,
-    DeliveryPartnerProfile,
 )
 
 
 async def seed():
     async with AsyncSessionLocal() as db:
+        # 0. Default PlatformConfig (Bug 1)
+        cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
+        if not cfg:
+            db.add(PlatformConfig(key="default"))
+
         # 1. Admin account
         admin = (await db.execute(select(User).where(User.phone == "9000000001"))).scalar_one_or_none()
         if not admin:
@@ -92,8 +100,11 @@ async def seed():
                 application_status=KitchenApplicationStatus.APPROVED,
                 is_active=True,
                 is_open=True,
+                operating_days=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+                operating_hours="08:00 AM - 10:00 PM",
                 fssai_number="DEMO-FSSAI-21226009001421",
                 fssai_category="Registration",
+                fssai_valid_until=ist_today() + timedelta(days=365),
                 rating_avg=Decimal("4.90"),
                 review_count=214,
             )
@@ -112,6 +123,7 @@ async def seed():
                     is_veg=True,
                 )
             )
+
         # 5. Delivery Partner (Vikram Nair — online in Indiranagar)
         dp_user = (await db.execute(select(User).where(User.phone == "9741288320"))).scalar_one_or_none()
         if not dp_user:

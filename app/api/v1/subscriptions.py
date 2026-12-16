@@ -10,7 +10,8 @@ from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
 from app.core.security import require_roles
-from app.domain.geo import haversine_km, is_fssai_valid, ist_today
+from app.domain.config import get_or_create_platform_config
+from app.domain.geo import WEEKDAY_NAMES, haversine_km, is_fssai_valid, ist_today
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.domain.order_machine import DomainRuleError
 from app.models import (
@@ -22,14 +23,17 @@ from app.models import (
     KitchenLedgerEntry,
     LedgerEntryType,
     Locality,
+    Notification,
     NotificationCategory,
     Order,
+    OrderEvent,
+    OrderItem,
     OrderStatus,
+    OrderType,
     Payment,
     PaymentMethod,
     PaymentStatus,
     PayoutStatus,
-    PlatformConfig,
     Refund,
     SubscriptionFulfilment,
     SubscriptionPaymentOption,
@@ -39,7 +43,7 @@ from app.models import (
     User,
     UserRole,
 )
-from app.schemas.slice2 import RefundOut
+from app.schemas.slice2 import OrderOut, RefundOut
 from app.schemas.slice4 import (
     CustomerSubscriptionOut,
     FulfilmentOut,
@@ -51,18 +55,6 @@ from app.schemas.slice4 import (
 )
 
 router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
-
-WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-
-
-async def _get_config(db: AsyncSession) -> PlatformConfig:
-    cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
-    if cfg:
-        return cfg
-    cfg = PlatformConfig(key="default")
-    db.add(cfg)
-    await db.flush()
-    return cfg
 
 
 def _serialize_sub(
@@ -247,7 +239,7 @@ async def subscribe_to_plan(
             serving_days_added += 1
         cursor += timedelta(days=1)
 
-    cfg = await _get_config(db)
+    cfg = await get_or_create_platform_config(db)
     is_full_plan = body.payment_option == SubscriptionPaymentOption.FULL_PLAN
     initial_status = SubscriptionStatus.PENDING_PAYMENT if is_full_plan else SubscriptionStatus.ACTIVE
     payment_deadline = (now + timedelta(seconds=cfg.upi_payment_seconds)) if is_full_plan else None
@@ -262,9 +254,12 @@ async def subscribe_to_plan(
         address_snapshot={
             "label": addr.label,
             "line1": addr.line1,
+            "landmark": addr.landmark,
             "area": addr.area,
             "city": addr.city,
             "pincode": addr.pincode,
+            "lat": str(addr.latitude),
+            "lng": str(addr.longitude),
         },
         price_snapshot=plan.price,
         per_meal_price_snapshot=plan.per_meal_price,
@@ -308,7 +303,6 @@ async def retry_subscription_payment(
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Item 3: Re-initiate UPI payment for an unexpired pending_payment subscription."""
     now = datetime.now(timezone.utc)
     sub = (
         await db.execute(
@@ -397,7 +391,7 @@ async def pay_per_meal_fulfilment(
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-053 (Item 1): Select UPI or COD payment for an individual per-meal subscription fulfilment."""
+    """FR-053: Select UPI or COD payment for an individual per-meal subscription fulfilment."""
     sub = (
         await db.execute(
             select(CustomerSubscription)
@@ -426,11 +420,13 @@ async def pay_per_meal_fulfilment(
         raise HTTPException(status_code=404, detail="Fulfilment not found")
     if fulfilment.status != FulfilmentStatus.SCHEDULED:
         raise HTTPException(status_code=409, detail=f"Cannot pay for fulfilment in state '{fulfilment.status.value}'")
+    if fulfilment.scheduled_date < ist_today():
+        raise HTTPException(status_code=409, detail="Cannot pay for a past-dated fulfilment")
     if fulfilment.payment_status in (PaymentStatus.PAID, PaymentStatus.COD_SELECTED):
         raise HTTPException(status_code=409, detail="Payment already confirmed for this meal")
 
     now = datetime.now(timezone.utc)
-    cfg = await _get_config(db)
+    cfg = await get_or_create_platform_config(db)
     provider_ref: str | None = None
 
     if body.method == PaymentMethod.COD:
@@ -496,14 +492,14 @@ async def pay_per_meal_fulfilment(
     )
 
 
-@router.post("/fulfilments/{fulfilment_id}/deliver", response_model=FulfilmentOut)
-async def mark_fulfilment_delivered(
+@router.post("/fulfilments/{fulfilment_id}/dispatch", response_model=OrderOut, status_code=status.HTTP_201_CREATED)
+async def dispatch_fulfilment_order(
     fulfilment_id: uuid.UUID,
     request: Request,
     owner: User = Depends(require_roles(UserRole.KITCHEN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-053 & FR-055: Deliver a subscription meal only after payment gate is satisfied; credit per-meal ledger."""
+    """Bug 2 & OQ-004: Materialize today's paid subscription meal into a real Order with delivery-partner fulfilment."""
     kitchen = (await db.execute(select(Kitchen).where(Kitchen.owner_id == owner.id))).scalar_one_or_none()
     if not kitchen:
         raise HTTPException(status_code=404, detail="Kitchen not found")
@@ -521,7 +517,16 @@ async def mark_fulfilment_delivered(
     if not fulfilment:
         raise HTTPException(status_code=404, detail="Subscription fulfilment not found")
     if fulfilment.status != FulfilmentStatus.SCHEDULED:
-        raise HTTPException(status_code=409, detail=f"Cannot deliver fulfilment in state '{fulfilment.status.value}'")
+        raise HTTPException(status_code=409, detail=f"Cannot dispatch fulfilment in state '{fulfilment.status.value}'")
+    if fulfilment.order_id is not None:
+        raise HTTPException(status_code=409, detail="Order already dispatched for this fulfilment")
+
+    today_ist = ist_today()
+    if fulfilment.scheduled_date != today_ist:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Fulfilment scheduled for {fulfilment.scheduled_date.isoformat()} can only be dispatched on that IST date",
+        )
 
     sub = (
         await db.execute(
@@ -537,56 +542,110 @@ async def mark_fulfilment_delivered(
         if fulfilment.payment_status not in (PaymentStatus.PAID, PaymentStatus.COD_SELECTED):
             raise HTTPException(
                 status_code=409,
-                detail="Per-meal fulfilment cannot be delivered until UPI is verified or COD is selected",
+                detail="Per-meal fulfilment cannot be dispatched until UPI is verified or COD is selected",
             )
-        if fulfilment.payment_method == PaymentMethod.COD:
-            fulfilment.payment_status = PaymentStatus.PAID
-            cod_pay = (
-                await db.execute(
-                    select(Payment).where(
-                        Payment.fulfilment_id == fulfilment.id,
-                        Payment.method == PaymentMethod.COD,
-                    )
-                )
-            ).scalars().first()
-            if cod_pay:
-                cod_pay.status = PaymentStatus.PAID
-                cod_pay.verified_at = datetime.now(timezone.utc)
+        order_payment_method = fulfilment.payment_method
+        order_payment_status = fulfilment.payment_status
+    else:
+        order_payment_method = PaymentMethod.UPI
+        order_payment_status = PaymentStatus.PAID
 
-        cfg = await _get_config(db)
-        commission = (sub.per_meal_price_snapshot * cfg.commission_rate).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_UP
-        )
-        net = (sub.per_meal_price_snapshot - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        db.add(
-            KitchenLedgerEntry(
-                kitchen_id=sub.kitchen_id,
-                subscription_id=sub.id,
-                entry_type=LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
-                description=f"Per-meal subscription delivery — {sub.plan_title_snapshot} ({fulfilment.scheduled_date} {fulfilment.meal_slot})",
-                gross_amount=sub.per_meal_price_snapshot,
-                commission_amount=commission,
-                adjustment_amount=Decimal("0.00"),
-                net_amount=net,
-                payout_status=PayoutStatus.PENDING,
+    cfg = await get_or_create_platform_config(db)
+    now = datetime.now(timezone.utc)
+
+    snap = dict(sub.address_snapshot)
+    lat_val = snap.get("lat")
+    lng_val = snap.get("lng")
+    if lat_val is not None and lng_val is not None:
+        dist = haversine_km(float(lat_val), float(lng_val), float(kitchen.latitude), float(kitchen.longitude))
+    else:
+        dist = 1.0
+    dist_dec = Decimal(str(dist)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    if cfg.subscription_auto_confirm:
+        initial_order_status = OrderStatus.PAYMENT_CONFIRMED
+        accepted_at = now
+        event_note = "Subscription meal auto-confirmed and unlocked for preparation (OQ-004)"
+    else:
+        initial_order_status = OrderStatus.WAITING_ACCEPTANCE
+        accepted_at = None
+        event_note = f"Subscription meal awaiting kitchen acceptance ({cfg.kitchen_accept_seconds}s window)"
+
+    order = Order(
+        order_code=f"SUB-{secrets.token_hex(3).upper()}",
+        customer_id=sub.customer_id,
+        kitchen_id=kitchen.id,
+        order_type=OrderType.SCHEDULED,
+        scheduled_slot=fulfilment.meal_slot,
+        service_date=fulfilment.scheduled_date,
+        delivery_address_snapshot=snap,
+        kitchen_name_snapshot=kitchen.name,
+        distance_km=dist_dec,
+        subtotal=sub.per_meal_price_snapshot,
+        delivery_fee=Decimal("0.00"),
+        commission_rate_snapshot=cfg.commission_rate,
+        total_amount=sub.per_meal_price_snapshot,
+        status=initial_order_status,
+        payment_method=order_payment_method,
+        payment_status=order_payment_status,
+        acceptance_deadline_at=now + timedelta(seconds=cfg.kitchen_accept_seconds),
+        accepted_at=accepted_at,
+        prep_estimate_mins=20,
+        items=[
+            OrderItem(
+                item_name=f"{sub.plan_title_snapshot} ({fulfilment.meal_slot})",
+                unit_price=sub.per_meal_price_snapshot,
+                quantity=1,
+                is_veg=True,
             )
-        )
+        ],
+        events=[
+            OrderEvent(
+                status=initial_order_status,
+                actor_id=owner.id,
+                actor_role=owner.role.value,
+                note=event_note,
+            )
+        ],
+    )
+    db.add(order)
+    await db.flush()
+    fulfilment.order_id = order.id
 
-    fulfilment.status = FulfilmentStatus.DELIVERED
-    notif = await create_notification(
+    cust_notif = await create_notification(
         db,
         user_id=sub.customer_id,
         category=NotificationCategory.SUBSCRIPTION,
-        title=f"Subscription meal delivered ({fulfilment.meal_slot})",
-        body=f"{sub.plan_title_snapshot} meal for {fulfilment.scheduled_date.isoformat()} has been delivered.",
-        entity_type="subscription_fulfilment",
-        entity_id=str(fulfilment.id),
+        title=f"Today's {fulfilment.meal_slot} meal is scheduled ({order.order_code})",
+        body=f"{kitchen.name} has started processing your {sub.plan_title_snapshot} meal.",
+        entity_type="order",
+        entity_id=str(order.id),
         is_transactional=True,
     )
     await db.commit()
-    await enqueue_push_deliveries(request.app.state.arq, [notif])
-    await db.refresh(fulfilment)
-    return fulfilment
+
+    if not cfg.subscription_auto_confirm:
+        await request.app.state.arq.enqueue_job(
+            "expire_unaccepted_order",
+            str(order.id),
+            _defer_by=timedelta(seconds=cfg.kitchen_accept_seconds),
+        )
+    await enqueue_push_deliveries(request.app.state.arq, [cust_notif])
+
+    loaded_order = (
+        await db.execute(
+            select(Order)
+            .where(Order.id == order.id)
+            .options(selectinload(Order.items), selectinload(Order.events))
+        )
+    ).scalar_one()
+    out = OrderOut.model_validate(loaded_order)
+    out.delivery_address_snapshot = {
+        "area": snap.get("area"),
+        "city": snap.get("city"),
+        "pincode": snap.get("pincode"),
+    }
+    return out
 
 
 @router.get("/{sub_id}/refunds", response_model=list[RefundOut])
@@ -613,6 +672,7 @@ async def list_subscription_refunds(
 @router.post("/{sub_id}/pause-toggle", response_model=CustomerSubscriptionOut)
 async def pause_or_resume_subscription(
     sub_id: uuid.UUID,
+    request: Request,
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -625,16 +685,42 @@ async def pause_or_resume_subscription(
 
     if sub.status == SubscriptionStatus.ACTIVE:
         sub.status = SubscriptionStatus.PAUSED
+        action_word = "paused"
         for f in sub.fulfilments:
-            if f.status == FulfilmentStatus.SCHEDULED:
+            if f.status == FulfilmentStatus.SCHEDULED and f.order_id is None:
                 f.status = FulfilmentStatus.PAUSED
     else:
         sub.status = SubscriptionStatus.ACTIVE
+        action_word = "resumed"
         for f in sub.fulfilments:
             if f.status == FulfilmentStatus.PAUSED:
                 f.status = FulfilmentStatus.SCHEDULED
 
+    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == sub.kitchen_id))).scalar_one()
+    notifs = [
+        await create_notification(
+            db,
+            user_id=sub.customer_id,
+            category=NotificationCategory.SUBSCRIPTION,
+            title=f"Subscription {action_word}: {sub.plan_title_snapshot}",
+            body=f"Your meal plan has been {action_word}.",
+            entity_type="subscription",
+            entity_id=str(sub.id),
+            is_transactional=True,
+        ),
+        await create_notification(
+            db,
+            user_id=kitchen.owner_id,
+            category=NotificationCategory.SUBSCRIPTION,
+            title=f"Subscriber {action_word} plan",
+            body=f"Customer {action_word} subscription '{sub.plan_title_snapshot}'.",
+            entity_type="subscription",
+            entity_id=str(sub.id),
+            is_transactional=True,
+        ),
+    ]
     await db.commit()
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
     return _serialize_sub(await _load_sub(db, sub.id, customer.id))
 
 
@@ -651,7 +737,10 @@ async def skip_next_meal(
 
     today_ist = ist_today()
     next_meal = next(
-        (f for f in sub.fulfilments if f.status == FulfilmentStatus.SCHEDULED and f.scheduled_date >= today_ist),
+        (
+            f for f in sub.fulfilments
+            if f.status == FulfilmentStatus.SCHEDULED and f.scheduled_date >= today_ist and f.order_id is None
+        ),
         None,
     )
     if not next_meal:
@@ -679,9 +768,33 @@ async def skip_next_meal(
         await db.flush()
         refund_id = str(refund.id)
 
+    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == sub.kitchen_id))).scalar_one()
+    notifs = [
+        await create_notification(
+            db,
+            user_id=sub.customer_id,
+            category=NotificationCategory.SUBSCRIPTION,
+            title=f"Meal skipped ({next_meal.scheduled_date.isoformat()} {next_meal.meal_slot})",
+            body=f"Skipped upcoming meal on {sub.plan_title_snapshot}.",
+            entity_type="subscription",
+            entity_id=str(sub.id),
+            is_transactional=True,
+        ),
+        await create_notification(
+            db,
+            user_id=kitchen.owner_id,
+            category=NotificationCategory.SUBSCRIPTION,
+            title=f"Subscriber skipped {next_meal.meal_slot} ({next_meal.scheduled_date.isoformat()})",
+            body=f"Customer skipped {next_meal.meal_slot} on '{sub.plan_title_snapshot}'.",
+            entity_type="subscription",
+            entity_id=str(sub.id),
+            is_transactional=True,
+        ),
+    ]
     await db.commit()
     if refund_id:
         await request.app.state.arq.enqueue_job("process_refund", refund_id)
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
 
     return _serialize_sub(await _load_sub(db, sub.id, customer.id), refund_initiated=refund_id is not None)
 
@@ -707,13 +820,17 @@ async def cancel_subscription(
         raise HTTPException(status_code=409, detail="Subscription already cancelled or expired")
 
     total_meals = len(sub.fulfilments)
-    unserved_fulfilments = [
-        f for f in sub.fulfilments if f.status in (FulfilmentStatus.SCHEDULED, FulfilmentStatus.PAUSED)
+    cancellable_fulfilments = [
+        f for f in sub.fulfilments
+        if f.status in (FulfilmentStatus.SCHEDULED, FulfilmentStatus.PAUSED) and f.order_id is None
     ]
-    unserved_meals = len(unserved_fulfilments)
+    # Bug 4: For full-plan refunds, include previously SKIPPED meals since the customer never received them
+    refundable_full_plan_count = len(cancellable_fulfilments) + sum(
+        1 for f in sub.fulfilments if f.status == FulfilmentStatus.SKIPPED
+    )
 
     sub.status = SubscriptionStatus.CANCELLED
-    for f in unserved_fulfilments:
+    for f in cancellable_fulfilments:
         f.status = FulfilmentStatus.CANCELLED
 
     pending_payments = (
@@ -739,15 +856,18 @@ async def cancel_subscription(
             )
         ).scalars().first()
 
-        if paid_payment and total_meals > 0 and unserved_meals > 0:
-            ratio = Decimal(unserved_meals) / Decimal(total_meals)
+        if paid_payment and total_meals > 0 and refundable_full_plan_count > 0:
+            ratio = Decimal(refundable_full_plan_count) / Decimal(total_meals)
             refund_amount = (sub.price_snapshot * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
             refund = Refund(
                 subscription_id=sub.id,
                 payment_id=paid_payment.id,
                 amount=refund_amount,
-                reason=f"Pro-rata subscription cancellation refund ({unserved_meals}/{total_meals} unserved meals)",
+                reason=(
+                    f"Pro-rata subscription cancellation refund "
+                    f"({refundable_full_plan_count}/{total_meals} unserved/skipped meals)"
+                ),
             )
             db.add(refund)
             await db.flush()
@@ -769,7 +889,10 @@ async def cancel_subscription(
                         kitchen_id=sub.kitchen_id,
                         subscription_id=sub.id,
                         entry_type=LedgerEntryType.ADJUSTMENT,
-                        description=f"Reversal for cancelled subscription — {sub.plan_title_snapshot} ({unserved_meals}/{total_meals} unserved)",
+                        description=(
+                            f"Reversal for cancelled subscription — {sub.plan_title_snapshot} "
+                            f"({refundable_full_plan_count}/{total_meals} unserved/skipped)"
+                        ),
                         gross_amount=Decimal("0.00"),
                         commission_amount=rev_comm,
                         adjustment_amount=rev_net,
@@ -778,8 +901,7 @@ async def cancel_subscription(
                     )
                 )
     else:
-        # Per-meal plan: expire pending fulfilment intents & refund any already prepaid unserved meals
-        for f in unserved_fulfilments:
+        for f in cancellable_fulfilments:
             f_payments = (
                 await db.execute(select(Payment).where(Payment.fulfilment_id == f.id))
             ).scalars().all()
@@ -797,8 +919,32 @@ async def cancel_subscription(
                     await db.flush()
                     refund_ids.append(str(refund.id))
 
+    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == sub.kitchen_id))).scalar_one()
+    notifs: list[Notification] = [
+        await create_notification(
+            db,
+            user_id=sub.customer_id,
+            category=NotificationCategory.SUBSCRIPTION,
+            title=f"Subscription cancelled: {sub.plan_title_snapshot}",
+            body="Your subscription has been cancelled." + (" Refund initiated." if refund_ids else ""),
+            entity_type="subscription",
+            entity_id=str(sub.id),
+            is_transactional=True,
+        ),
+        await create_notification(
+            db,
+            user_id=kitchen.owner_id,
+            category=NotificationCategory.SUBSCRIPTION,
+            title=f"Subscription cancelled by customer",
+            body=f"Customer cancelled '{sub.plan_title_snapshot}'.",
+            entity_type="subscription",
+            entity_id=str(sub.id),
+            is_transactional=True,
+        ),
+    ]
     await db.commit()
     for rid in refund_ids:
         await request.app.state.arq.enqueue_job("process_refund", rid)
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
 
     return _serialize_sub(await _load_sub(db, sub.id, customer.id), refund_initiated=bool(refund_ids))

@@ -92,6 +92,12 @@ class PlatformConfig(UUIDTimestampMixin, Base):
     incident_window_days: Mapped[int] = mapped_column(
         Integer, default=30, server_default="30", nullable=False
     )
+    subscription_auto_confirm: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
+    max_delivery_offer_attempts: Mapped[int] = mapped_column(
+        Integer, default=3, server_default="3", nullable=False
+    )
 
 
 class Order(UUIDTimestampMixin, Base):

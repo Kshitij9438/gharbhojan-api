@@ -4,14 +4,15 @@ import uuid
 
 from sqlalchemy import select, text
 
-from app.models import CustomerSubscription, NotificationCategory
+from app.domain.geo import ist_today
 from app.domain.notifications import create_notification
+from app.models import CustomerSubscription, NotificationCategory
 from app.workers.tasks import expire_unpaid_subscription
 from tests.conftest import sign_upi_webhook
 
 
 async def test_per_meal_subscription_requires_payment_and_credits_on_delivery(client, seed_base, fake_arq):
-    cust_h, kit_h = seed_base["cust_h"], seed_base["kit_h"]
+    cust_h, kit_h, dp_h = seed_base["cust_h"], seed_base["kit_h"], seed_base["dp_h"]
     addr_id = str(seed_base["address"].id)
 
     plan = (
@@ -30,21 +31,27 @@ async def test_per_meal_subscription_requires_payment_and_credits_on_delivery(cl
         )
     ).json()
 
+    # Subscribe starting TODAY so the meal can be dispatched today
     sub = (
         await client.post(
             "/subscriptions",
             headers=cust_h,
-            json={"plan_id": plan["id"], "address_id": addr_id, "payment_option": "per_meal"},
+            json={
+                "plan_id": plan["id"],
+                "address_id": addr_id,
+                "payment_option": "per_meal",
+                "start_date": ist_today().isoformat(),
+            },
         )
     ).json()
     fulfilment_id = sub["fulfilments"][0]["id"]
     assert sub["fulfilments"][0]["payment_status"] == "unselected"
 
-    # Item 1: Kitchen CANNOT deliver an unpaid per-meal fulfilment
-    r_unpaid = await client.post(f"/subscriptions/fulfilments/{fulfilment_id}/deliver", headers=kit_h)
+    # Kitchen CANNOT dispatch an unpaid per-meal fulfilment
+    r_unpaid = await client.post(f"/subscriptions/fulfilments/{fulfilment_id}/dispatch", headers=kit_h)
     assert r_unpaid.status_code == 409
 
-    # Customer initiates UPI for the fulfilment -> webhook verifies -> kitchen delivers -> ledger credited
+    # Customer initiates UPI for the fulfilment -> webhook verifies -> kitchen dispatches real delivery order
     pay_r = await client.post(
         f"/subscriptions/{sub['id']}/fulfilments/{fulfilment_id}/pay",
         headers=cust_h,
@@ -58,8 +65,21 @@ async def test_per_meal_subscription_requires_payment_and_credits_on_delivery(cl
     wh = await client.post("/webhooks/upi", content=raw, headers=h)
     assert wh.status_code == 200 and wh.json()["payment_status"] == "paid"
 
-    deliv = await client.post(f"/subscriptions/fulfilments/{fulfilment_id}/deliver", headers=kit_h)
-    assert deliv.status_code == 200 and deliv.json()["status"] == "delivered"
+    disp = await client.post(f"/subscriptions/fulfilments/{fulfilment_id}/dispatch", headers=kit_h)
+    assert disp.status_code == 201
+    order_id = disp.json()["id"]
+
+    # Kitchen prepares -> ready -> delivery partner picks up & completes -> fulfilment delivered & ledger credited
+    await client.post(f"/orders/{order_id}/kitchen/prepare", headers=kit_h)
+    await client.post(f"/orders/{order_id}/kitchen/ready", headers=kit_h)
+    offer = (await client.get("/delivery/offers", headers=dp_h)).json()[0]
+    await client.post(f"/delivery/offers/{offer['id']}/accept", headers=dp_h)
+    await client.post(f"/delivery/orders/{order_id}/pickup", headers=dp_h)
+    await client.post(f"/delivery/orders/{order_id}/complete", headers=dp_h)
+
+    mine = (await client.get("/subscriptions/mine", headers=cust_h)).json()
+    assert mine[0]["served_meals"] == 1
+    assert mine[0]["fulfilments"][0]["status"] == "delivered"
 
     # Kitchen ledger credited 150 - 12% = 132.00
     ledger = (await client.get("/ledger/kitchen/me", headers=kit_h)).json()
@@ -96,14 +116,12 @@ async def test_pending_subscription_expiry_frees_capacity_and_retry_works(client
     ).json()
     assert sub1["status"] == "pending_payment" and sub1["payment_deadline_at"] is not None
 
-    # /mine returns active payment_reference; retry issues fresh reference
     mine = (await client.get("/subscriptions/mine", headers=cust_h)).json()
     assert mine[0]["payment_reference"] == sub1["payment_reference"]
 
     retried = (await client.post(f"/subscriptions/{sub1['id']}/payment/retry", headers=cust_h)).json()
     assert retried["payment_reference"] != sub1["payment_reference"]
 
-    # Capacity=1 blocks a 2nd subscription while 1st is pending_payment
     blocked = await client.post(
         "/subscriptions",
         headers=cust_h,
@@ -111,7 +129,6 @@ async def test_pending_subscription_expiry_frees_capacity_and_retry_works(client
     )
     assert blocked.status_code == 409
 
-    # Force payment deadline in past -> worker expires subscription -> capacity freed!
     sub_row = (
         await db_session.execute(select(CustomerSubscription).where(CustomerSubscription.id == uuid.UUID(sub1["id"])))
     ).scalar_one()
@@ -136,14 +153,12 @@ async def test_config_delivery_payout_partner_offer_alert_and_push_tracking(clie
         seed_base["dp_h"],
     )
 
-    # Item 2: Update payout config -> offer payout must reflect 50 + 10/km
     await client.patch(
         "/admin/config",
         headers=adm_h,
         json={"delivery_base_payout": "50.00", "delivery_per_km_payout": "10.00", "reason": "Test payout config"},
     )
 
-    # Item 4: Kitchen owner disables optional notifications -> MUST still receive transactional order alert
     await client.patch("/auth/me", headers=kit_h, json={"notifications_enabled": False})
 
     order = (
@@ -158,7 +173,6 @@ async def test_config_delivery_payout_partner_offer_alert_and_push_tracking(clie
         )
     ).json()
 
-    # Non-transactional alert respects notifications_enabled=False -> marked skipped
     owner_id = seed_base["owner"].id
     db_session.expire_all()
     opt_notif = await create_notification(
@@ -179,7 +193,6 @@ async def test_config_delivery_payout_partner_offer_alert_and_push_tracking(clie
     assert order_notif["delivery_status"] == "sent"
     assert order_notif["provider_reference"].startswith("PUSH_DEV_")
 
-    # Complete through ready -> delivery partner receives offer notification & configured payout
     await client.post(f"/orders/{order['id']}/kitchen/accept", headers=kit_h)
     ref = (await client.post(f"/orders/{order['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
     raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": order["total_amount"]})
@@ -195,7 +208,6 @@ async def test_config_delivery_payout_partner_offer_alert_and_push_tracking(clie
     dp_notifs = (await client.get("/notifications", headers=dp_h)).json()
     assert any(n["entity_type"] == "delivery_offer" and n["delivery_status"] == "sent" for n in dp_notifs)
 
-    # Item 5 (FR-093): User without device token records delivery_status='failed' + failure_reason
     no_dev = (
         await client.post(
             "/auth/register",
@@ -220,7 +232,7 @@ async def test_config_delivery_payout_partner_offer_alert_and_push_tracking(clie
 
 
 async def test_alembic_check_constraints_present(db_session):
-    """Item 6: Verify Alembic migration actually created both XOR check constraints in PostgreSQL."""
+    """Verify Alembic migration actually created both XOR check constraints in PostgreSQL."""
     rows = (
         await db_session.execute(
             text(

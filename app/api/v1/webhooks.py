@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit
 from app.core.config import settings
 from app.core.database import get_db
+from app.domain.config import get_or_create_platform_config
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
     CustomerSubscription,
@@ -26,7 +27,6 @@ from app.models import (
     Payment,
     PaymentStatus,
     PayoutStatus,
-    PlatformConfig,
     Refund,
     SubscriptionFulfilment,
     SubscriptionStatus,
@@ -279,9 +279,10 @@ async def upi_payment_webhook(
             payment.verified_at = now
             sub.status = SubscriptionStatus.ACTIVE
 
-            cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
-            rate = cfg.commission_rate if cfg else Decimal("0.1200")
-            commission = (sub.price_snapshot * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            cfg = await get_or_create_platform_config(db)
+            commission = (sub.price_snapshot * cfg.commission_rate).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
             net = (sub.price_snapshot - commission).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             db.add(
                 KitchenLedgerEntry(

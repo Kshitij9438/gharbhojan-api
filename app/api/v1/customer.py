@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
+from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import get_penalized_kitchen_ids
 from app.domain.geo import haversine_km, is_fssai_valid, ist_today
 from app.models import (
@@ -17,7 +18,6 @@ from app.models import (
     MenuItem,
     Order,
     OrderStatus,
-    PlatformConfig,
 )
 from app.schemas.slice1 import KitchenPublicOut, MenuItemOut
 
@@ -54,7 +54,7 @@ async def discover_kitchens(
 
     rows = (await db.execute(stmt)).all()
 
-    # Item 7 (NFR-018): Exclude kitchens with expired FSSAI licences
+    # NFR-018: Exclude kitchens with missing or expired FSSAI licences
     valid_rows = [(k, loc) for k, loc in rows if is_fssai_valid(k.fssai_valid_until)]
     if not valid_rows:
         return []
@@ -77,9 +77,8 @@ async def discover_kitchens(
     ).all()
     order_counts = {kid: int(cnt) for kid, cnt in order_counts_rows}
 
-    cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one_or_none()
-    if cfg is None:
-        cfg = PlatformConfig(key="default")
+    # Bug 1: Always flush default PlatformConfig row before reading defaults
+    cfg = await get_or_create_platform_config(db)
     penalized_ids = await get_penalized_kitchen_ids(db, kitchens_list, cfg)
 
     ranked: list[tuple[bool, Decimal, KitchenPublicOut]] = []
@@ -119,7 +118,6 @@ async def discover_kitchens(
         out.estimated_prep_mins = est_prep
         ranked.append((kitchen.id in penalized_ids, dist_dec, out))
 
-    # Item 10: Penalized kitchens sort lower internally without exposing internal penalty flag
     ranked.sort(key=lambda item: (item[0], item[1]))
     return [item[2] for item in ranked]
 

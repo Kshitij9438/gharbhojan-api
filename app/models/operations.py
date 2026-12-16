@@ -44,6 +44,7 @@ class FulfilmentStatus(StrEnum):
     SKIPPED = "skipped"
     DELIVERED = "delivered"
     CANCELLED = "cancelled"
+    MISSED = "missed"
 
 
 class TicketCategory(StrEnum):
@@ -153,6 +154,13 @@ class SubscriptionFulfilment(UUIDTimestampMixin, Base):
         default=PaymentStatus.UNSELECTED,
         server_default="unselected",
         nullable=False,
+    )
+    order_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("orders.id", ondelete="SET NULL"),
+        unique=True,
+        nullable=True,
+        index=True,
     )
 
     subscription: Mapped["CustomerSubscription"] = relationship(back_populates="fulfilments")

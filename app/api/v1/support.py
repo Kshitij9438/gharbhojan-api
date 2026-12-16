@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import require_roles
+from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import dispatch_waiting_orders
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
@@ -27,7 +28,6 @@ from app.models import (
     Payment,
     PaymentMethod,
     PaymentStatus,
-    PlatformConfig,
     Refund,
     UndeliverableResolution,
     User,
@@ -85,7 +85,7 @@ async def resolve_undeliverable_order(
 
     if body.fault_attribution == FaultAttribution.CUSTOMER and order.payment_method == PaymentMethod.COD:
         customer = (await db.execute(select(User).where(User.id == order.customer_id).with_for_update())).scalar_one()
-        cfg = (await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))).scalar_one()
+        cfg = await get_or_create_platform_config(db)
         customer.cod_failed_count += 1
         if customer.cod_failed_count >= cfg.cod_max_failed_before_suspend:
             customer.cod_suspended_until = datetime.now(timezone.utc) + timedelta(days=cfg.cod_suspension_days)
@@ -141,7 +141,7 @@ async def admin_manual_assign_partner(
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-060, FR-082, FR-091 (Item 9): Manual assignment guarding active/online/idle partner state."""
+    """FR-060, FR-082, FR-091: Manual assignment guarding active/online/idle partner state."""
     order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one_or_none()
     if not order or order.status != OrderStatus.READY_FOR_PICKUP:
         raise HTTPException(status_code=409, detail="Order must be in 'ready_for_pickup' for manual assignment")
@@ -175,7 +175,6 @@ async def admin_manual_assign_partner(
         raise HTTPException(status_code=409, detail="Delivery partner already has an active delivery assignment")
 
     now = datetime.now(timezone.utc)
-    # Expire any pending offers on this order so no other partner can accept a stale offer
     pending_offers = (
         await db.execute(
             select(DeliveryOffer).where(
@@ -241,7 +240,7 @@ async def force_cancel_order(
     staff: User = Depends(require_roles(UserRole.ADMIN, UserRole.SUPPORT)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-071 & FR-082: Audited admin/support exception cancel with optional full refund & rider release."""
+    """FR-071 & FR-082 (Bug 5): Exception cancel with optional refund & rider release; blocks UNDELIVERABLE."""
     order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -250,13 +249,17 @@ async def force_cancel_order(
             status_code=409,
             detail=f"Cannot force-cancel order in terminal state '{order.status.value}'",
         )
+    if order.status == OrderStatus.UNDELIVERABLE:
+        raise HTTPException(
+            status_code=409,
+            detail="Undeliverable orders must be closed via /operations/orders/{order_id}/attribute-undeliverable",
+        )
 
     now = datetime.now(timezone.utc)
     prior_status = order.status
     order.status = OrderStatus.CANCELLED
     order.failure_reason = f"Force-cancelled by {staff.role.value}: {body.reason}"
 
-    # Expire any pending offers & pending UPI intents
     pending_offers = (
         await db.execute(
             select(DeliveryOffer).where(
@@ -282,7 +285,6 @@ async def force_cancel_order(
 
     notifs: list[Notification] = []
 
-    # Release assigned delivery partner if any, and notify them (FR-091)
     active_assignment = (
         await db.execute(
             select(DeliveryAssignment)
@@ -324,9 +326,7 @@ async def force_cancel_order(
             )
         ).scalars().first()
         existing_refund = (
-            await db.execute(
-                select(Refund).where(Refund.payment_id == paid_payment.id)
-            )
+            await db.execute(select(Refund).where(Refund.payment_id == paid_payment.id))
             if paid_payment
             else None
         )
@@ -399,13 +399,10 @@ async def force_cancel_order(
             )
         ).scalar_one_or_none()
         if profile and profile.is_online:
-            cfg = (
-                await db.execute(select(PlatformConfig).where(PlatformConfig.key == "default"))
-            ).scalar_one_or_none()
-            if cfg:
-                await dispatch_waiting_orders(
-                    db, cfg=cfg, arq_pool=request.app.state.arq, out_notifications=notifs
-                )
+            cfg = await get_or_create_platform_config(db)
+            await dispatch_waiting_orders(
+                db, cfg=cfg, arq_pool=request.app.state.arq, out_notifications=notifs
+            )
 
     await db.commit()
     if refund_id:

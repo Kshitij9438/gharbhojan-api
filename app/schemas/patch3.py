@@ -42,6 +42,8 @@ class PlatformConfigOut(ORMBase):
     kitchen_incident_warn_limit: int
     kitchen_incident_suspend_limit: int
     incident_window_days: int
+    subscription_auto_confirm: bool  
+    max_delivery_offer_attempts: int
 
 
 class PlatformConfigUpdate(BaseModel):
@@ -59,6 +61,8 @@ class PlatformConfigUpdate(BaseModel):
     kitchen_incident_suspend_limit: int | None = Field(default=None, ge=2, le=20)
     reason: str = Field(min_length=3, max_length=300)
     incident_window_days: int | None = Field(default=None, ge=1, le=365)
+    subscription_auto_confirm: bool | None = None  
+    max_delivery_offer_attempts: int | None = Field(default=None, ge=1, le=10)
 
 
 class LocalityUpdate(BaseModel):

@@ -4,11 +4,10 @@ import uuid
 
 from sqlalchemy import select
 
+from app.core.security import hash_password
 from app.domain.geo import ist_today
 from app.models import (
-    AuditLog,
     CustomerSubscription,
-    DeliveryOffer,
     Kitchen,
     KitchenApplicationStatus,
     Order,
@@ -17,7 +16,6 @@ from app.models import (
     User,
     UserRole,
 )
-from app.core.security import hash_password
 from app.workers.tasks import sweep_overdue_timers
 from tests.conftest import sign_upi_webhook
 
@@ -58,17 +56,20 @@ async def test_document_leak_closed_and_fssai_expiry_enforced(client, seed_base,
 
     doc_ids = []
     for dt in ("identity_proof", "address_proof", "fssai_licence", "kitchen_photo"):
+        payload = {"doc_type": dt, "file_key": f"secret/{dt}.jpg", "document_number": f"NUM-{dt}"}
+        if dt == "fssai_licence":
+            payload["valid_until"] = yesterday
         doc = (
             await client.post(
                 "/kitchen/application/documents",
                 headers=exp_kit_h,
-                json={"doc_type": dt, "file_key": f"secret/{dt}.jpg", "document_number": f"NUM-{dt}"},
+                json=payload,
             )
         ).json()
         doc_ids.append(doc["id"])
     await client.post("/kitchen/application/submit", headers=exp_kit_h)
 
-    # Item 8: GET /admin/kitchen-applications MUST NOT expose file_key or document_number
+    # GET /admin/kitchen-applications MUST NOT expose file_key or document_number
     queue = (await client.get("/admin/kitchen-applications", headers=adm_h)).json()
     target_app = next(a for a in queue if a["application_id"] == draft["id"])
     assert len(target_app["documents"]) == 4
@@ -122,7 +123,7 @@ async def test_owner_suspension_cascades_and_manual_assign_guards(client, seed_b
     kitchen_id = str(seed_base["kitchen"].id)
     partner_id = str(seed_base["partner"].id)
 
-    # Item 9: Suspending kitchen owner cascades to kitchen (removed from discovery)
+    # Suspending kitchen owner cascades to kitchen (removed from discovery)
     susp = await client.patch(
         f"/admin/users/{owner_id}/status",
         headers=adm_h,
@@ -180,7 +181,7 @@ async def test_owner_suspension_cascades_and_manual_assign_guards(client, seed_b
     assert r_assign.status_code == 200 and r_assign.json()["status"] == "partner_assigned"
     assert (await client.get("/delivery/offers", headers=dp_h)).json() == []
 
-    # FR-071 / FR-082: Support/Admin force-cancel releases partner and triggers full UPI refund
+    # Support/Admin force-cancel releases partner and triggers full UPI refund
     fc = await client.post(
         f"/operations/orders/{o['id']}/force-cancel",
         headers=seed_base["support_h"],
@@ -190,7 +191,6 @@ async def test_owner_suspension_cascades_and_manual_assign_guards(client, seed_b
     await fake_arq.run_immediate()
     refunds = (await client.get(f"/orders/{o['id']}/refunds", headers=cust_h)).json()
     assert refunds[0]["status"] == "completed"
-    # Partner is now idle again
     assert (await client.get("/delivery/active", headers=dp_h)).json() is None
 
 
@@ -225,7 +225,10 @@ async def test_penalty_reset_on_reinstate_capacity_hiding_and_support_audit(clie
         application_status=KitchenApplicationStatus.APPROVED,
         is_active=True,
         is_open=True,
+        operating_days=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+        operating_hours="12:00 AM - 11:59 PM",
         daily_capacity=20,
+        fssai_valid_until=ist_today() + timedelta(days=365),
     )
     db_session.add(kitchen2)
     await db_session.commit()
@@ -250,11 +253,10 @@ async def test_penalty_reset_on_reinstate_capacity_hiding_and_support_audit(clie
         await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
         await client.post(f"/orders/{o['id']}/kitchen/cancel", headers=kit_h, json={"reason": f"Cancel {i}"})
         if i == 1:
-            # Under REDUCED_VISIBILITY, closer penalized kitchen sorts AFTER farther clean kitchen
             disc_pen = (await client.get("/customer/kitchens?lat=12.9784&lng=77.6408")).json()
             assert disc_pen[0]["id"] == str(kitchen2.id) and disc_pen[1]["id"] == kitchen_id
 
-    # Admin reinstates -> penalty_reset_at set -> next single incident starts fresh at WARNING (not re-suspended!)
+    # Admin reinstates -> penalty_reset_at set -> next single incident starts fresh at WARNING
     await client.post(f"/admin/kitchens/{kitchen_id}/suspend?is_active=true&reason=Rehabilitated", headers=adm_h)
     await client.patch("/kitchen/ops", headers=kit_h, json={"is_open": True})
 
@@ -366,7 +368,6 @@ async def test_cron_safety_net_sweeps_overdue_orders_and_subscriptions(client, s
     sub_row.payment_deadline_at = past
     await db_session.commit()
 
-    # Run cron safety-net sweeper -> resolves all 3 without relying on deferred Redis jobs
     swept = await sweep_overdue_timers({"redis": fake_arq})
     assert swept["unaccepted_orders"] == 1
     assert swept["unpaid_orders"] == 1
