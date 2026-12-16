@@ -12,6 +12,7 @@ from app.core.security import require_roles
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import dispatch_next_delivery_offer, dispatch_waiting_orders
 from app.domain.notifications import create_notification, enqueue_push_deliveries
+from app.domain.subscriptions import maybe_complete_subscription
 from app.models import (
     CustomerSubscription,
     DeliveryAssignment,
@@ -99,7 +100,6 @@ async def list_pending_offers(
 
     out: list[DeliveryOfferOut] = []
     for offer, order, kitchen in rows:
-        # FR-061 & INT-004: Expose only locality/area & COD amount before offer acceptance
         cod_due = order.total_amount if order.payment_method == PaymentMethod.COD else Decimal("0.00")
         out.append(
             DeliveryOfferOut(
@@ -237,7 +237,11 @@ async def mark_picked_up(
     assignment = (
         await db.execute(
             select(DeliveryAssignment)
-            .where(DeliveryAssignment.order_id == order_id, DeliveryAssignment.partner_id == partner.id)
+            .where(
+                DeliveryAssignment.order_id == order_id,
+                DeliveryAssignment.partner_id == partner.id,
+                DeliveryAssignment.failed_at.is_(None),
+            )
             .with_for_update()
         )
     ).scalar_one_or_none()
@@ -285,7 +289,11 @@ async def mark_delivered(
     assignment = (
         await db.execute(
             select(DeliveryAssignment)
-            .where(DeliveryAssignment.order_id == order_id, DeliveryAssignment.partner_id == partner.id)
+            .where(
+                DeliveryAssignment.order_id == order_id,
+                DeliveryAssignment.partner_id == partner.id,
+                DeliveryAssignment.failed_at.is_(None),
+            )
             .with_for_update()
         )
     ).scalar_one_or_none()
@@ -318,24 +326,37 @@ async def mark_delivered(
         )
     )
 
-    # Bug 2: Complete linked subscription fulfilment without double-crediting FULL_PLAN
-    linked_fulfilment = (
+    # Consistent lock order: CustomerSubscription -> SubscriptionFulfilment
+    link = (
         await db.execute(
-            select(SubscriptionFulfilment)
-            .where(SubscriptionFulfilment.order_id == order.id)
-            .with_for_update()
+            select(SubscriptionFulfilment.id, SubscriptionFulfilment.subscription_id).where(
+                SubscriptionFulfilment.order_id == order.id
+            )
         )
-    ).scalar_one_or_none()
+    ).first()
 
-    if linked_fulfilment is not None:
-        linked_fulfilment.status = FulfilmentStatus.DELIVERED
+    if link is not None:
+        fid, sid = link
         sub = (
             await db.execute(
                 select(CustomerSubscription)
-                .where(CustomerSubscription.id == linked_fulfilment.subscription_id)
+                .where(CustomerSubscription.id == sid)
+                .options(selectinload(CustomerSubscription.fulfilments))
                 .with_for_update()
             )
         ).scalar_one()
+        linked_fulfilment = (
+            await db.execute(
+                select(SubscriptionFulfilment)
+                .where(SubscriptionFulfilment.id == fid)
+                .with_for_update()
+            )
+        ).scalar_one()
+
+        linked_fulfilment.status = FulfilmentStatus.DELIVERED
+        for f in sub.fulfilments:
+            if f.id == linked_fulfilment.id:
+                f.status = FulfilmentStatus.DELIVERED
 
         if sub.payment_option == SubscriptionPaymentOption.PER_MEAL:
             if order.payment_method == PaymentMethod.COD:
@@ -373,6 +394,8 @@ async def mark_delivered(
                     payout_status=PayoutStatus.PENDING,
                 )
             )
+
+        maybe_complete_subscription(sub)
     else:
         commission = (order.subtotal * order.commission_rate_snapshot).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
@@ -431,7 +454,11 @@ async def report_undeliverable(
     assignment = (
         await db.execute(
             select(DeliveryAssignment)
-            .where(DeliveryAssignment.order_id == order_id, DeliveryAssignment.partner_id == partner.id)
+            .where(
+                DeliveryAssignment.order_id == order_id,
+                DeliveryAssignment.partner_id == partner.id,
+                DeliveryAssignment.failed_at.is_(None),
+            )
             .with_for_update()
         )
     ).scalar_one_or_none()

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import secrets
 import uuid
@@ -16,13 +16,21 @@ from app.domain.dispatch import (
     dispatch_waiting_orders,
     record_kitchen_incident,
 )
-from app.domain.geo import ist_today
+from app.domain.geo import is_fssai_valid, ist_today
 from app.domain.notifications import create_notification
+from app.domain.subscriptions import (
+    materialize_fulfilment_order,
+    maybe_complete_subscription,
+    reconcile_failed_subscription_order,
+    remaining_refundable_amount,
+)
 from app.models import (
     CustomerSubscription,
     DeliveryOffer,
     DeliveryOfferStatus,
     FulfilmentStatus,
+    Kitchen,
+    KitchenApplicationStatus,
     KitchenIncidentType,
     KitchenLedgerEntry,
     LedgerEntryType,
@@ -87,9 +95,10 @@ async def deliver_push_notification(ctx, notification_id: str) -> str:
 
 
 async def expire_unaccepted_order(ctx, order_id: str) -> str:
-    """FR-037 & FR-097: Auto-reject after 2 minutes if kitchen has not responded and log reliability incident."""
+    """FR-037 & FR-097: Auto-reject after 2 minutes, reconcile any linked subscription meal & log incident."""
     now = datetime.now(timezone.utc)
     notif_id: str | None = None
+    sub_refund_id: str | None = None
     async with AsyncSessionLocal() as db:
         order = (
             await db.execute(
@@ -103,12 +112,19 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
 
         order.status = OrderStatus.REJECTED
         order.failure_reason = "Auto-rejected: kitchen did not respond within 2 minutes"
+        _, sub_refund_id = await reconcile_failed_subscription_order(
+            db,
+            order=order,
+            target_status=FulfilmentStatus.MISSED,
+            reason="Auto-refund: kitchen did not respond to subscription meal within 2 minutes",
+            issue_refund=True,
+        )
         db.add(
             OrderEvent(
                 order_id=order.id,
                 status=OrderStatus.REJECTED,
                 actor_role="system",
-                note=order.failure_reason,
+                note=order.failure_reason + (" (subscription refund initiated)" if sub_refund_id else ""),
             )
         )
         cfg = await get_or_create_platform_config(db)
@@ -124,7 +140,10 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
             user_id=order.customer_id,
             category=NotificationCategory.ORDER,
             title=f"Order {order.order_code} expired",
-            body="The kitchen did not respond within 2 minutes. No payment was taken.",
+            body=(
+                "The kitchen did not respond within 2 minutes. "
+                + ("Full refund initiated." if sub_refund_id else "No payment was taken.")
+            ),
             entity_type="order",
             entity_id=str(order.id),
             is_transactional=True,
@@ -133,8 +152,11 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
             notif_id = str(notif.id)
         await db.commit()
 
-    if notif_id and ctx.get("redis"):
-        await ctx["redis"].enqueue_job("deliver_push_notification", notif_id)
+    if ctx.get("redis"):
+        if sub_refund_id:
+            await ctx["redis"].enqueue_job("process_refund", sub_refund_id)
+        if notif_id:
+            await ctx["redis"].enqueue_job("deliver_push_notification", notif_id)
     return "rejected"
 
 
@@ -325,6 +347,19 @@ async def process_refund(ctx, refund_id: str) -> str:
                 )
             ).scalar_one()
             customer_id = sub.customer_id
+            if fulfilment.order_id is not None:
+                linked_order = (
+                    await db.execute(select(Order).where(Order.id == fulfilment.order_id))
+                ).scalar_one_or_none()
+                if linked_order is not None:
+                    db.add(
+                        OrderEvent(
+                            order_id=linked_order.id,
+                            status=linked_order.status,
+                            actor_role="payment_gateway",
+                            note=f"Subscription meal refund of ₹{refund.amount} completed (ref: {refund.provider_refund_ref})",
+                        )
+                    )
 
         if customer_id is not None:
             notif = await create_notification(
@@ -347,25 +382,43 @@ async def process_refund(ctx, refund_id: str) -> str:
     return "completed"
 
 
-async def resolve_missed_fulfilments(ctx) -> int:
-    """Bug 3: Mark past-dated SCHEDULED meals MISSED, auto-refund prepaid meals & reverse kitchen ledger."""
+async def auto_dispatch_due_fulfilments(ctx) -> int:
+    """Bug 4: Auto-materialize today's paid subscription meals into real delivery Orders."""
     today_ist = ist_today()
-    refund_ids: list[str] = []
+    dispatched = 0
+    defer_order_ids: list[tuple[str, int]] = []
     notif_ids: list[str] = []
-    resolved = 0
 
     async with AsyncSessionLocal() as db:
-        missed_ids = (
+        cfg = await get_or_create_platform_config(db)
+        due_pairs = (
             await db.execute(
-                select(SubscriptionFulfilment.id).where(
+                select(SubscriptionFulfilment.id, SubscriptionFulfilment.subscription_id)
+                .join(CustomerSubscription, SubscriptionFulfilment.subscription_id == CustomerSubscription.id)
+                .join(Kitchen, SubscriptionFulfilment.kitchen_id == Kitchen.id)
+                .where(
+                    SubscriptionFulfilment.scheduled_date == today_ist,
                     SubscriptionFulfilment.status == FulfilmentStatus.SCHEDULED,
-                    SubscriptionFulfilment.scheduled_date < today_ist,
                     SubscriptionFulfilment.order_id.is_(None),
+                    CustomerSubscription.status == SubscriptionStatus.ACTIVE,
+                    Kitchen.application_status == KitchenApplicationStatus.APPROVED,
+                    Kitchen.is_active.is_(True),
                 )
             )
-        ).scalars().all()
+        ).all()
 
-        for fid in missed_ids:
+        for fid, sid in due_pairs:
+            # Lock order: CustomerSubscription -> SubscriptionFulfilment
+            sub = (
+                await db.execute(
+                    select(CustomerSubscription)
+                    .where(CustomerSubscription.id == sid)
+                    .with_for_update(skip_locked=True)
+                )
+            ).scalar_one_or_none()
+            if not sub or sub.status != SubscriptionStatus.ACTIVE:
+                continue
+
             fulfilment = (
                 await db.execute(
                     select(SubscriptionFulfilment)
@@ -376,16 +429,88 @@ async def resolve_missed_fulfilments(ctx) -> int:
             if not fulfilment or fulfilment.status != FulfilmentStatus.SCHEDULED or fulfilment.order_id is not None:
                 continue
 
+            kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == fulfilment.kitchen_id))).scalar_one()
+            if not kitchen.is_active or not is_fssai_valid(kitchen.fssai_valid_until):
+                continue
+
+            if sub.payment_option == SubscriptionPaymentOption.PER_MEAL and fulfilment.payment_status not in (
+                PaymentStatus.PAID,
+                PaymentStatus.COD_SELECTED,
+            ):
+                continue
+
+            order, notifs = await materialize_fulfilment_order(
+                db,
+                fulfilment=fulfilment,
+                sub=sub,
+                kitchen=kitchen,
+                cfg=cfg,
+                actor=None,
+            )
+            dispatched += 1
+            if not cfg.subscription_auto_confirm:
+                defer_order_ids.append((str(order.id), cfg.kitchen_accept_seconds))
+            for n in notifs:
+                if n.push_eligible:
+                    notif_ids.append(str(n.id))
+
+        await db.commit()
+
+    if ctx.get("redis"):
+        for oid, delay_sec in defer_order_ids:
+            await ctx["redis"].enqueue_job(
+                "expire_unaccepted_order", oid, _defer_by=timedelta(seconds=delay_sec)
+            )
+        for nid in notif_ids:
+            await ctx["redis"].enqueue_job("deliver_push_notification", nid)
+    return dispatched
+
+
+async def resolve_missed_fulfilments(ctx) -> int:
+    """Mark past-dated SCHEDULED meals MISSED, auto-refund prepaid meals (capped) & reverse kitchen ledger."""
+    today_ist = ist_today()
+    refund_ids: list[str] = []
+    notif_ids: list[str] = []
+    resolved = 0
+
+    async with AsyncSessionLocal() as db:
+        missed_pairs = (
+            await db.execute(
+                select(SubscriptionFulfilment.id, SubscriptionFulfilment.subscription_id).where(
+                    SubscriptionFulfilment.status == FulfilmentStatus.SCHEDULED,
+                    SubscriptionFulfilment.scheduled_date < today_ist,
+                    SubscriptionFulfilment.order_id.is_(None),
+                )
+            )
+        ).all()
+
+        for fid, sid in missed_pairs:
+            # Lock order: CustomerSubscription -> SubscriptionFulfilment
             sub = (
                 await db.execute(
                     select(CustomerSubscription)
-                    .where(CustomerSubscription.id == fulfilment.subscription_id)
+                    .where(CustomerSubscription.id == sid)
                     .options(selectinload(CustomerSubscription.fulfilments))
-                    .with_for_update()
+                    .with_for_update(skip_locked=True)
                 )
-            ).scalar_one()
+            ).scalar_one_or_none()
+            if not sub:
+                continue
+
+            fulfilment = (
+                await db.execute(
+                    select(SubscriptionFulfilment)
+                    .where(SubscriptionFulfilment.id == fid)
+                    .with_for_update(skip_locked=True)
+                )
+            ).scalar_one_or_none()
+            if not fulfilment or fulfilment.status != FulfilmentStatus.SCHEDULED or fulfilment.order_id is not None:
+                continue
 
             fulfilment.status = FulfilmentStatus.MISSED
+            for f in sub.fulfilments:
+                if f.id == fulfilment.id:
+                    f.status = FulfilmentStatus.MISSED
             resolved += 1
 
             pending_pays = (
@@ -411,16 +536,19 @@ async def resolve_missed_fulfilments(ctx) -> int:
                     )
                 ).scalars().first()
                 if paid_pay:
-                    refund = Refund(
-                        fulfilment_id=fulfilment.id,
-                        payment_id=paid_pay.id,
-                        amount=paid_pay.amount,
-                        reason=f"Auto-refund for missed prepaid meal ({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})",
-                    )
-                    db.add(refund)
-                    await db.flush()
-                    refund_ids.append(str(refund.id))
-                    refund_amount = paid_pay.amount
+                    refundable = await remaining_refundable_amount(db, paid_pay)
+                    amt = min(paid_pay.amount, refundable)
+                    if amt > Decimal("0.00"):
+                        refund = Refund(
+                            fulfilment_id=fulfilment.id,
+                            payment_id=paid_pay.id,
+                            amount=amt,
+                            reason=f"Auto-refund for missed prepaid meal ({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})",
+                        )
+                        db.add(refund)
+                        await db.flush()
+                        refund_ids.append(str(refund.id))
+                        refund_amount = amt
             else:
                 paid_sub_pay = (
                     await db.execute(
@@ -433,49 +561,54 @@ async def resolve_missed_fulfilments(ctx) -> int:
                 total_meals = len(sub.fulfilments)
                 if paid_sub_pay and total_meals > 0:
                     ratio = Decimal("1") / Decimal(total_meals)
-                    amt = (sub.price_snapshot * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                    refund = Refund(
-                        fulfilment_id=fulfilment.id,
-                        payment_id=paid_sub_pay.id,
-                        amount=amt,
-                        reason=f"Auto-refund for missed full-plan meal ({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})",
-                    )
-                    db.add(refund)
-                    await db.flush()
-                    refund_ids.append(str(refund.id))
-                    refund_amount = amt
+                    raw_amt = (sub.price_snapshot * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    refundable = await remaining_refundable_amount(db, paid_sub_pay)
+                    amt = min(raw_amt, refundable)
+                    if amt > Decimal("0.00"):
+                        refund = Refund(
+                            fulfilment_id=fulfilment.id,
+                            payment_id=paid_sub_pay.id,
+                            amount=amt,
+                            reason=f"Auto-refund for missed full-plan meal ({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})",
+                        )
+                        db.add(refund)
+                        await db.flush()
+                        refund_ids.append(str(refund.id))
+                        refund_amount = amt
 
-                    orig_ledger = (
-                        await db.execute(
-                            select(KitchenLedgerEntry).where(
-                                KitchenLedgerEntry.subscription_id == sub.id,
-                                KitchenLedgerEntry.entry_type == LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
+                        orig_ledger = (
+                            await db.execute(
+                                select(KitchenLedgerEntry).where(
+                                    KitchenLedgerEntry.subscription_id == sub.id,
+                                    KitchenLedgerEntry.entry_type == LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
+                                )
                             )
-                        )
-                    ).scalars().first()
-                    if orig_ledger:
-                        rev_comm = -(orig_ledger.commission_amount * ratio).quantize(
-                            Decimal("0.01"), rounding=ROUND_HALF_UP
-                        )
-                        rev_net = -(orig_ledger.net_amount * ratio).quantize(
-                            Decimal("0.01"), rounding=ROUND_HALF_UP
-                        )
-                        db.add(
-                            KitchenLedgerEntry(
-                                kitchen_id=sub.kitchen_id,
-                                subscription_id=sub.id,
-                                entry_type=LedgerEntryType.ADJUSTMENT,
-                                description=(
-                                    f"Reversal for missed meal — {sub.plan_title_snapshot} "
-                                    f"({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})"
-                                ),
-                                gross_amount=Decimal("0.00"),
-                                commission_amount=rev_comm,
-                                adjustment_amount=rev_net,
-                                net_amount=rev_net,
-                                payout_status=PayoutStatus.PENDING,
+                        ).scalars().first()
+                        if orig_ledger:
+                            rev_comm = -(orig_ledger.commission_amount * ratio).quantize(
+                                Decimal("0.01"), rounding=ROUND_HALF_UP
                             )
-                        )
+                            rev_net = -(orig_ledger.net_amount * ratio).quantize(
+                                Decimal("0.01"), rounding=ROUND_HALF_UP
+                            )
+                            db.add(
+                                KitchenLedgerEntry(
+                                    kitchen_id=sub.kitchen_id,
+                                    subscription_id=sub.id,
+                                    entry_type=LedgerEntryType.ADJUSTMENT,
+                                    description=(
+                                        f"Reversal for missed meal — {sub.plan_title_snapshot} "
+                                        f"({fulfilment.scheduled_date.isoformat()} {fulfilment.meal_slot})"
+                                    ),
+                                    gross_amount=Decimal("0.00"),
+                                    commission_amount=rev_comm,
+                                    adjustment_amount=rev_net,
+                                    net_amount=rev_net,
+                                    payout_status=PayoutStatus.PENDING,
+                                )
+                            )
+
+            maybe_complete_subscription(sub)
 
             notif = await create_notification(
                 db,
@@ -504,7 +637,7 @@ async def resolve_missed_fulfilments(ctx) -> int:
 
 
 async def sweep_overdue_timers(ctx) -> dict[str, int]:
-    """NFR-004 (Bugs 3 & 6): Periodic safety net for overdue orders, offers, subscriptions, waiting dispatch & missed meals."""
+    """NFR-004: Periodic safety net for overdue timers, waiting dispatch, auto-dispatched & missed subscription meals."""
     now = datetime.now(timezone.utc)
     async with AsyncSessionLocal() as db:
         overdue_accept_ids = [
@@ -560,6 +693,7 @@ async def sweep_overdue_timers(ctx) -> dict[str, int]:
         "delivery_offers": 0,
         "unpaid_subscriptions": 0,
         "waiting_orders_dispatched": 0,
+        "auto_dispatched_fulfilments": 0,
         "missed_fulfilments": 0,
     }
     for oid in overdue_accept_ids:
@@ -590,6 +724,7 @@ async def sweep_overdue_timers(ctx) -> dict[str, int]:
             if n.push_eligible:
                 await ctx["redis"].enqueue_job("deliver_push_notification", str(n.id))
 
+    counts["auto_dispatched_fulfilments"] = await auto_dispatch_due_fulfilments(ctx)
     counts["missed_fulfilments"] = await resolve_missed_fulfilments(ctx)
     return counts
 
@@ -602,6 +737,7 @@ class WorkerSettings:
         expire_delivery_offer,
         process_refund,
         deliver_push_notification,
+        auto_dispatch_due_fulfilments,
         resolve_missed_fulfilments,
         sweep_overdue_timers,
     ]

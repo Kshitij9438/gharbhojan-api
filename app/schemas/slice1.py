@@ -5,7 +5,8 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models import AccountStatus, DocumentType, FoodCategory, KitchenApplicationStatus, UserRole
-
+from pydantic  import field_validator  
+from app.domain.geo import WEEKDAY_NAMES, validate_operating_hours
 
 class ORMBase(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -128,7 +129,24 @@ class KitchenOpsUpdate(BaseModel):
     operating_hours: str | None = None
     meal_slots: list[str] | None = None
     daily_capacity: int | None = Field(default=None, ge=1, le=500)
-    operating_days: list[str] | None = None
+    operating_days: list[str] | None = Field(default=None, min_length=1)
+
+    @field_validator("operating_hours")
+    @classmethod
+    def check_operating_hours(cls, v: str | None) -> str | None:
+        if v is not None:
+            return validate_operating_hours(v)
+        return v
+
+    @field_validator("operating_days")
+    @classmethod
+    def check_operating_days(cls, v: list[str] | None) -> list[str] | None:
+        if v is not None:
+            invalid = [d for d in v if d not in WEEKDAY_NAMES]
+            if invalid:
+                raise ValueError(f"Invalid operating_days: {invalid}. Use Mon..Sun")
+            return list(dict.fromkeys(v))
+        return v
 
 
 class MenuItemCreate(BaseModel):

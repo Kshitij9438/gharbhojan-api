@@ -354,7 +354,7 @@ async def update_user_status(
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-083 (Bug 8): Cascade suspension to kitchen or active delivery offers/assignments."""
+    """FR-083: Cascade suspension to kitchen or active delivery offers/assignments while preserving history."""
     if user_id == admin.id and body.status != AccountStatus.ACTIVE:
         raise HTTPException(status_code=400, detail="Admin cannot suspend or deactivate their own account")
 
@@ -415,8 +415,9 @@ async def update_user_status(
             ).scalar_one()
 
             if order.status == OrderStatus.PARTNER_ASSIGNED:
-                # Delete un-picked-up assignment so unique(order_id) allows reassignment to another partner
-                await db.delete(assignment)
+                # Mark failed (preserving history; partial unique index allows reassignment)
+                assignment.failed_at = now
+                assignment.failure_reason = f"Delivery partner {body.status.value} before pickup: {body.reason}"
                 await db.flush()
                 order.status = OrderStatus.READY_FOR_PICKUP
                 db.add(
@@ -599,7 +600,6 @@ async def decide_kitchen_application(
                 ),
             )
 
-        # Bug 7 (NFR-018): Require non-null, non-expired FSSAI validity date and sync onto Kitchen
         fssai_docs = [
             d for d in docs
             if d.doc_type == DocumentType.FSSAI_LICENCE

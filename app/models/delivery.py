@@ -10,7 +10,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 from app.models.base import UUIDTimestampMixin
 from app.models.users import enum_col
-
+from sqlalchemy import Index, text 
 
 class DeliveryOfferStatus(StrEnum):
     PENDING = "pending"
@@ -73,9 +73,17 @@ class DeliveryOffer(UUIDTimestampMixin, Base):
 
 class DeliveryAssignment(UUIDTimestampMixin, Base):
     __tablename__ = "delivery_assignments"
+    __table_args__ = (
+        Index(
+            "uq_delivery_assignments_active_order",
+            "order_id",
+            unique=True,
+            postgresql_where=text("failed_at IS NULL"),
+        ),
+    )
 
     order_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("orders.id", ondelete="RESTRICT"), unique=True, nullable=False
+        UUID(as_uuid=True), ForeignKey("orders.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     partner_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True

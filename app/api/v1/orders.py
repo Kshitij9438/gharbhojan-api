@@ -15,6 +15,7 @@ from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import dispatch_next_delivery_offer, record_kitchen_incident
 from app.domain.geo import (
     WEEKDAY_NAMES,
+    extract_slot_time,
     haversine_km,
     is_fssai_valid,
     is_within_operating_hours,
@@ -35,10 +36,12 @@ from app.domain.order_machine import (
     utcnow,
     validate_cod_eligibility,
 )
+from app.domain.subscriptions import reconcile_failed_subscription_order
 from app.models import (
     CustomerAddress,
     DeliveryAssignment,
     DeliveryOffer,
+    FulfilmentStatus,
     Kitchen,
     KitchenApplicationStatus,
     KitchenIncidentType,
@@ -55,6 +58,7 @@ from app.models import (
     PaymentMethod,
     PaymentStatus,
     Refund,
+    SubscriptionFulfilment,
     User,
     UserRole,
 )
@@ -170,9 +174,9 @@ async def place_order(
     if body.order_type == OrderType.IMMEDIATE and not kitchen.is_open:
         raise HTTPException(status_code=400, detail="Kitchen is currently closed for immediate orders")
 
-    # FR-016, FR-019, FR-034: Validate operating days, operating hours, and meal slots
+    # Bug 6 & FR-016/FR-019/FR-034: Fail-closed operating days, operating hours & slot-time validation
     service_day = WEEKDAY_NAMES[service_date.weekday()]
-    if kitchen.operating_days and service_day not in kitchen.operating_days:
+    if service_day not in (kitchen.operating_days or []):
         raise HTTPException(status_code=400, detail=f"Kitchen does not operate on {service_day}")
     if body.order_type == OrderType.IMMEDIATE and not is_within_operating_hours(
         kitchen.operating_hours, ist_now().time()
@@ -189,6 +193,12 @@ async def place_order(
             raise HTTPException(
                 status_code=400,
                 detail=f"Slot '{body.scheduled_slot}' is not supported by this kitchen (available: {kitchen.meal_slots})",
+            )
+        slot_time = extract_slot_time(body.scheduled_slot or "")
+        if slot_time is not None and not is_within_operating_hours(kitchen.operating_hours, slot_time):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Requested slot time '{body.scheduled_slot}' is outside kitchen operating hours ({kitchen.operating_hours})",
             )
 
     dist = haversine_km(float(addr.latitude), float(addr.longitude), float(kitchen.latitude), float(kitchen.longitude))
@@ -350,7 +360,8 @@ async def list_orders(
     elif user.role == UserRole.DELIVERY:
         has_accepted_assignment = True
         stmt = stmt.join(DeliveryAssignment, DeliveryAssignment.order_id == Order.id).where(
-            DeliveryAssignment.partner_id == user.id
+            DeliveryAssignment.partner_id == user.id,
+            DeliveryAssignment.failed_at.is_(None),
         )
     else:
         if kitchen_id:
@@ -397,6 +408,7 @@ async def get_order(
                 select(DeliveryAssignment.id).where(
                     DeliveryAssignment.order_id == order.id,
                     DeliveryAssignment.partner_id == user.id,
+                    DeliveryAssignment.failed_at.is_(None),
                 )
             )
         ).scalar_one_or_none()
@@ -442,9 +454,14 @@ async def list_order_refunds(
     if user.role == UserRole.DELIVERY:
         raise HTTPException(status_code=403, detail="Access denied")
 
-    rows = (
-        await db.execute(select(Refund).where(Refund.order_id == order.id).order_by(Refund.created_at.desc()))
-    ).scalars().all()
+    linked_fid = (
+        await db.execute(select(SubscriptionFulfilment.id).where(SubscriptionFulfilment.order_id == order.id))
+    ).scalar_one_or_none()
+    cond = Refund.order_id == order.id
+    if linked_fid is not None:
+        cond = cond | (Refund.fulfilment_id == linked_fid)
+
+    rows = (await db.execute(select(Refund).where(cond).order_by(Refund.created_at.desc()))).scalars().all()
     return list(rows)
 
 
@@ -460,13 +477,21 @@ async def customer_cancel_order(
         raise HTTPException(status_code=403, detail="Access denied")
 
     customer_cancel_before_acceptance(order, utcnow())
+    _, sub_refund_id = await reconcile_failed_subscription_order(
+        db,
+        order=order,
+        target_status=FulfilmentStatus.CANCELLED,
+        reason="Full refund — customer cancelled subscription meal before acceptance",
+        issue_refund=True,
+    )
     db.add(
         OrderEvent(
             order_id=order.id,
             status=OrderStatus.CANCELLED,
             actor_id=customer.id,
             actor_role=customer.role.value,
-            note="Cancelled by customer before kitchen acceptance",
+            note="Cancelled by customer before kitchen acceptance"
+            + (" (subscription refund initiated)" if sub_refund_id else ""),
         )
     )
     kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
@@ -481,6 +506,8 @@ async def customer_cancel_order(
         is_transactional=True,
     )
     await db.commit()
+    if sub_refund_id:
+        await request.app.state.arq.enqueue_job("process_refund", sub_refund_id)
     await enqueue_push_deliveries(request.app.state.arq, [notif])
     return _serialize_order(await _load_order_full(db, order.id), customer.role)
 
@@ -497,9 +524,16 @@ async def accept_order(
     cfg = await get_or_create_platform_config(db)
 
     try:
-        kitchen_accept(order, cfg, utcnow())
+        already_paid = kitchen_accept(order, cfg, utcnow())
     except DomainRuleError as exc:
         if exc.code == "ACCEPTANCE_EXPIRED":
+            _, timeout_refund_id = await reconcile_failed_subscription_order(
+                db,
+                order=order,
+                target_status=FulfilmentStatus.MISSED,
+                reason="Auto-refund: kitchen did not accept subscription meal in time",
+                issue_refund=True,
+            )
             db.add(OrderEvent(order_id=order.id, status=OrderStatus.REJECTED, actor_role="system", note=exc.message))
             await record_kitchen_incident(
                 db,
@@ -513,41 +547,69 @@ async def accept_order(
                 user_id=order.customer_id,
                 category=NotificationCategory.ORDER,
                 title=f"Order {order.order_code} expired",
-                body="The kitchen did not respond within the acceptance window. No payment was taken.",
+                body=(
+                    "The kitchen did not respond within the acceptance window. "
+                    + ("Full refund initiated." if timeout_refund_id else "No payment was taken.")
+                ),
                 entity_type="order",
                 entity_id=str(order.id),
                 is_transactional=True,
             )
             await db.commit()
+            if timeout_refund_id:
+                await request.app.state.arq.enqueue_job("process_refund", timeout_refund_id)
             await enqueue_push_deliveries(request.app.state.arq, [exp_notif])
         raise
 
-    db.add(
-        OrderEvent(
-            order_id=order.id,
-            status=OrderStatus.PAYMENT_PENDING,
-            actor_id=owner.id,
-            actor_role=owner.role.value,
-            note=f"Kitchen accepted; customer has {cfg.upi_payment_seconds}s to select COD or pay via UPI",
+    if already_paid:
+        # Bug 3: Pre-paid / COD-selected subscription order jumps directly to PAYMENT_CONFIRMED
+        db.add(
+            OrderEvent(
+                order_id=order.id,
+                status=OrderStatus.PAYMENT_CONFIRMED,
+                actor_id=owner.id,
+                actor_role=owner.role.value,
+                note="Kitchen accepted pre-paid subscription meal; unlocked for preparation",
+            )
         )
-    )
-    notif = await create_notification(
-        db,
-        user_id=order.customer_id,
-        category=NotificationCategory.ORDER,
-        title=f"Order {order.order_code} accepted",
-        body=f"Complete UPI payment or select COD within {cfg.upi_payment_seconds}s.",
-        entity_type="order",
-        entity_id=str(order.id),
-        is_transactional=True,
-    )
-    await db.commit()
+        notif = await create_notification(
+            db,
+            user_id=order.customer_id,
+            category=NotificationCategory.ORDER,
+            title=f"Order {order.order_code} accepted",
+            body="Kitchen accepted your subscription meal and can now begin preparation.",
+            entity_type="order",
+            entity_id=str(order.id),
+            is_transactional=True,
+        )
+        await db.commit()
+    else:
+        db.add(
+            OrderEvent(
+                order_id=order.id,
+                status=OrderStatus.PAYMENT_PENDING,
+                actor_id=owner.id,
+                actor_role=owner.role.value,
+                note=f"Kitchen accepted; customer has {cfg.upi_payment_seconds}s to select COD or pay via UPI",
+            )
+        )
+        notif = await create_notification(
+            db,
+            user_id=order.customer_id,
+            category=NotificationCategory.ORDER,
+            title=f"Order {order.order_code} accepted",
+            body=f"Complete UPI payment or select COD within {cfg.upi_payment_seconds}s.",
+            entity_type="order",
+            entity_id=str(order.id),
+            is_transactional=True,
+        )
+        await db.commit()
+        await request.app.state.arq.enqueue_job(
+            "expire_unpaid_order",
+            str(order.id),
+            _defer_by=timedelta(seconds=cfg.upi_payment_seconds),
+        )
 
-    await request.app.state.arq.enqueue_job(
-        "expire_unpaid_order",
-        str(order.id),
-        _defer_by=timedelta(seconds=cfg.upi_payment_seconds),
-    )
     await enqueue_push_deliveries(request.app.state.arq, [notif])
     return _serialize_order(await _load_order_full(db, order.id), owner.role)
 
@@ -564,13 +626,21 @@ async def reject_order(
     await _assert_kitchen_owns_order(db, owner, order)
 
     kitchen_reject(order, body.reason)
+    _, sub_refund_id = await reconcile_failed_subscription_order(
+        db,
+        order=order,
+        target_status=FulfilmentStatus.CANCELLED,
+        reason=f"Kitchen rejected subscription meal: {body.reason}",
+        issue_refund=True,
+    )
     db.add(
         OrderEvent(
             order_id=order.id,
             status=OrderStatus.REJECTED,
             actor_id=owner.id,
             actor_role=owner.role.value,
-            note=f"Rejected by kitchen: {body.reason}",
+            note=f"Rejected by kitchen: {body.reason}"
+            + (" (subscription refund initiated)" if sub_refund_id else ""),
         )
     )
     notif = await create_notification(
@@ -578,12 +648,15 @@ async def reject_order(
         user_id=order.customer_id,
         category=NotificationCategory.ORDER,
         title=f"Order {order.order_code} declined",
-        body=f"Kitchen declined your order: {body.reason}",
+        body=f"Kitchen declined your order: {body.reason}"
+        + (" Full refund initiated." if sub_refund_id else ""),
         entity_type="order",
         entity_id=str(order.id),
         is_transactional=True,
     )
     await db.commit()
+    if sub_refund_id:
+        await request.app.state.arq.enqueue_job("process_refund", sub_refund_id)
     await enqueue_push_deliveries(request.app.state.arq, [notif])
     return _serialize_order(await _load_order_full(db, order.id), owner.role)
 
@@ -819,32 +892,40 @@ async def kitchen_cancel_after_accept(
     await _assert_kitchen_owns_order(db, owner, order)
 
     needs_refund = kitchen_cancel_post_acceptance(order, body.reason)
-    refund_id: str | None = None
+    is_sub_order, refund_id = await reconcile_failed_subscription_order(
+        db,
+        order=order,
+        target_status=FulfilmentStatus.CANCELLED,
+        reason=f"Full refund — kitchen cancelled subscription meal: {body.reason}",
+        issue_refund=True,
+    )
 
-    if needs_refund:
-        paid_payment = (
-            await db.execute(
-                select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
+    if not is_sub_order:
+        if needs_refund:
+            paid_payment = (
+                await db.execute(
+                    select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
+                )
+            ).scalars().first()
+            refund = Refund(
+                order_id=order.id,
+                payment_id=paid_payment.id if paid_payment else None,
+                amount=order.total_amount,
+                reason=f"Full refund — kitchen cancelled after acceptance: {body.reason}",
             )
-        ).scalars().first()
-        refund = Refund(
-            order_id=order.id,
-            payment_id=paid_payment.id if paid_payment else None,
-            amount=order.total_amount,
-            reason=f"Full refund — kitchen cancelled after acceptance: {body.reason}",
-        )
-        db.add(refund)
-        await db.flush()
-        refund_id = str(refund.id)
-    else:
-        pending_payments = (
-            await db.execute(
-                select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PENDING)
-            )
-        ).scalars().all()
-        for p in pending_payments:
-            p.status = PaymentStatus.EXPIRED
+            db.add(refund)
+            await db.flush()
+            refund_id = str(refund.id)
+        else:
+            pending_payments = (
+                await db.execute(
+                    select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PENDING)
+                )
+            ).scalars().all()
+            for p in pending_payments:
+                p.status = PaymentStatus.EXPIRED
 
+    refund_initiated = refund_id is not None
     db.add(
         OrderEvent(
             order_id=order.id,
@@ -852,7 +933,7 @@ async def kitchen_cancel_after_accept(
             actor_id=owner.id,
             actor_role=owner.role.value,
             note=f"Cancelled by kitchen after acceptance: {body.reason}"
-            + (" (full refund initiated)" if needs_refund else ""),
+            + (" (full refund initiated)" if refund_initiated else ""),
         )
     )
     cfg = await get_or_create_platform_config(db)
@@ -868,7 +949,7 @@ async def kitchen_cancel_after_accept(
         user_id=order.customer_id,
         category=NotificationCategory.ORDER,
         title=f"Order {order.order_code} cancelled by kitchen",
-        body=f"{body.reason}." + (" Full refund initiated." if needs_refund else ""),
+        body=f"{body.reason}." + (" Full refund initiated." if refund_initiated else ""),
         entity_type="order",
         entity_id=str(order.id),
         is_transactional=True,

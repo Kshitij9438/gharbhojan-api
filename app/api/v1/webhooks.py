@@ -334,17 +334,25 @@ async def upi_payment_webhook(
 
     # --- Branch 3: Per-Meal Subscription Fulfilment Payment (FR-053) ---
     if payment.fulfilment_id is not None:
-        fulfilment = (
+        # Consistent lock order: CustomerSubscription -> SubscriptionFulfilment
+        sub_id = (
             await db.execute(
-                select(SubscriptionFulfilment)
-                .where(SubscriptionFulfilment.id == payment.fulfilment_id)
-                .with_for_update()
+                select(SubscriptionFulfilment.subscription_id).where(
+                    SubscriptionFulfilment.id == payment.fulfilment_id
+                )
             )
         ).scalar_one()
         sub = (
             await db.execute(
                 select(CustomerSubscription)
-                .where(CustomerSubscription.id == fulfilment.subscription_id)
+                .where(CustomerSubscription.id == sub_id)
+                .with_for_update()
+            )
+        ).scalar_one()
+        fulfilment = (
+            await db.execute(
+                select(SubscriptionFulfilment)
+                .where(SubscriptionFulfilment.id == payment.fulfilment_id)
                 .with_for_update()
             )
         ).scalar_one()

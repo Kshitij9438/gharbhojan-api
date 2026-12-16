@@ -1,8 +1,9 @@
+from ast import Import
 from datetime import datetime
 from decimal import Decimal
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models import (
     AccountStatus,
@@ -13,7 +14,8 @@ from app.models import (
     NotificationDeliveryStatus,
 )
 from app.schemas.slice4 import TicketOut
-
+from pydantic import field_validator   
+from app.domain.geo import WEEKDAY_NAMES 
 
 class ORMBase(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -113,8 +115,17 @@ class KitchenProfileUpdate(BaseModel):
     cover_image_url: str | None = None
     cuisines: list[str] | None = Field(default=None, min_length=1)
     specialty: str | None = Field(default=None, max_length=160)
-    operating_days: list[str] | None = None
+    operating_days: list[str] | None = Field(default=None, min_length=1)
 
+    @field_validator("operating_days")
+    @classmethod
+    def check_operating_days(cls, v: list[str] | None) -> list[str] | None:
+        if v is not None:
+            invalid = [d for d in v if d not in WEEKDAY_NAMES]
+            if invalid:
+                raise ValueError(f"Invalid operating_days: {invalid}. Use Mon..Sun")
+            return list(dict.fromkeys(v))
+        return v
 
 class MenuItemUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=140)

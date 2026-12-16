@@ -11,6 +11,7 @@ from app.core.security import require_roles
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import dispatch_waiting_orders
 from app.domain.notifications import create_notification, enqueue_push_deliveries
+from app.domain.subscriptions import reconcile_failed_subscription_order
 from app.models import (
     AccountStatus,
     DeliveryAssignment,
@@ -18,6 +19,7 @@ from app.models import (
     DeliveryOfferStatus,
     DeliveryPartnerProfile,
     FaultAttribution,
+    FulfilmentStatus,
     Kitchen,
     KitchenIncident,
     Notification,
@@ -47,7 +49,7 @@ async def resolve_undeliverable_order(
     staff: User = Depends(require_roles(UserRole.SUPPORT, UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-096, FR-070, BR-014, BR-027, BR-028: Fault attribution, refund & COD safeguard."""
+    """FR-096, FR-070, BR-014, BR-027, BR-028: Fault attribution, refund (order or subscription) & COD safeguard."""
     order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -62,7 +64,18 @@ async def resolve_undeliverable_order(
 
     refund_issued = False
     refund_id: str | None = None
-    if (
+
+    is_sub_order, sub_refund_id = await reconcile_failed_subscription_order(
+        db,
+        order=order,
+        target_status=FulfilmentStatus.MISSED,
+        reason=f"Undeliverable subscription meal ({body.fault_attribution.value} fault): {body.reason}",
+        issue_refund=(body.fault_attribution != FaultAttribution.CUSTOMER),
+    )
+    if is_sub_order:
+        refund_id = sub_refund_id
+        refund_issued = refund_id is not None
+    elif (
         body.fault_attribution != FaultAttribution.CUSTOMER
         and order.payment_method == PaymentMethod.UPI
         and order.payment_status == PaymentStatus.PAID
@@ -240,7 +253,7 @@ async def force_cancel_order(
     staff: User = Depends(require_roles(UserRole.ADMIN, UserRole.SUPPORT)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-071 & FR-082 (Bug 5): Exception cancel with optional refund & rider release; blocks UNDELIVERABLE."""
+    """FR-071 & FR-082: Exception cancel with subscription reconciliation, optional refund & rider release."""
     order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -315,7 +328,16 @@ async def force_cancel_order(
         )
 
     refund_id: str | None = None
-    if (
+    is_sub_order, sub_refund_id = await reconcile_failed_subscription_order(
+        db,
+        order=order,
+        target_status=FulfilmentStatus.CANCELLED,
+        reason=f"Support/Admin force-cancelled subscription meal: {body.reason}",
+        issue_refund=body.issue_refund,
+    )
+    if is_sub_order:
+        refund_id = sub_refund_id
+    elif (
         body.issue_refund
         and order.payment_method == PaymentMethod.UPI
         and order.payment_status == PaymentStatus.PAID

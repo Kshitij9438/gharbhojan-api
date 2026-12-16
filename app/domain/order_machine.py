@@ -28,7 +28,8 @@ def customer_cancel_before_acceptance(order: Order, now: datetime) -> None:
     order.failure_reason = "Cancelled by customer before kitchen acceptance"
 
 
-def kitchen_accept(order: Order, cfg: PlatformConfig, now: datetime) -> None:
+def kitchen_accept(order: Order, cfg: PlatformConfig, now: datetime) -> bool:
+    """Returns True if payment is already satisfied (e.g. subscription order in manual-accept mode)."""
     if order.status != OrderStatus.WAITING_ACCEPTANCE:
         raise DomainRuleError("INVALID_STATE", f"Cannot accept order in state '{order.status}'")
     # FR-036 & NFR-004: Authoritative server-clock check
@@ -37,10 +38,17 @@ def kitchen_accept(order: Order, cfg: PlatformConfig, now: datetime) -> None:
         order.failure_reason = "2-minute kitchen acceptance window expired"
         raise DomainRuleError("ACCEPTANCE_EXPIRED", "Order expired after 2-minute kitchen window.")
 
+    order.accepted_at = now
+    # Bug 3: Subscription orders with verified UPI or selected COD skip PAYMENT_PENDING
+    if order.payment_status in (PaymentStatus.PAID, PaymentStatus.COD_SELECTED):
+        order.status = OrderStatus.PAYMENT_CONFIRMED
+        order.payment_deadline_at = None
+        return True
+
     # FR-044 & BR-008: Payment requested only after kitchen acceptance
     order.status = OrderStatus.PAYMENT_PENDING
-    order.accepted_at = now
     order.payment_deadline_at = now + timedelta(seconds=cfg.upi_payment_seconds)
+    return False
 
 
 def kitchen_reject(order: Order, reason: str) -> None:

@@ -104,6 +104,7 @@ class CustomerSubscriptionOut(ORMBase):
     payment_reference: str | None = None
     refund_initiated: bool = False
     fulfilments: list[FulfilmentOut]
+    missed_meals: int = 0
 
 # --- Reviews ---
 class ReviewCreateRequest(BaseModel):
@@ -201,4 +202,20 @@ class FulfilmentPaymentResponse(BaseModel):
     fulfilment: FulfilmentOut
     provider_reference: str | None = None
 
+class KitchenFulfilmentItemOut(BaseModel):
+    """Bug 4 & INT-004: Kitchen view of scheduled subscription meals (delivery address redacted to area)."""
+
+    fulfilment_id: uuid.UUID
+    subscription_id: uuid.UUID
+    plan_title: str
+    customer_name: str
+    delivery_area: str
+    scheduled_date: date
+    meal_slot: str
+    status: FulfilmentStatus
+    payment_option: SubscriptionPaymentOption
+    payment_method: PaymentMethod | None
+    payment_status: PaymentStatus
+    order_id: uuid.UUID | None
+    can_dispatch: bool
 
