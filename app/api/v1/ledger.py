@@ -1,9 +1,10 @@
-from datetime import datetime, timezone
-from decimal import Decimal
 import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit
@@ -149,7 +150,7 @@ async def settle_kitchen_payout(
             detail=f"Net pending balance (₹{total}) must be positive to settle",
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     payout = KitchenPayout(
         kitchen_id=body.kitchen_id,
         amount=total,
@@ -158,7 +159,11 @@ async def settle_kitchen_payout(
         settled_at=now,
     )
     db.add(payout)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Payout provider_reference already exists") from exc
 
     for entry in pending:
         entry.payout_id = payout.id
@@ -177,7 +182,12 @@ async def settle_kitchen_payout(
         reason=f"Settled {len(pending)} ledger entries",
         details={"amount": str(total), "provider_reference": body.provider_reference},
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Payout provider_reference already exists") from exc
+
     return {
         "payout_id": str(payout.id),
         "entries_settled": len(pending),

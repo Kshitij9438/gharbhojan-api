@@ -1,4 +1,3 @@
-from decimal import Decimal
 
 from tests.conftest import sign_upi_webhook
 

@@ -1,7 +1,7 @@
-from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import hmac
+from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import ValidationError
@@ -87,7 +87,7 @@ async def upi_payment_webhook(
         await db.commit()
         raise HTTPException(status_code=422, detail="Payment amount mismatch")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     refund_to_process_id: str | None = None
     notifs: list[Notification] = []
 

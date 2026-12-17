@@ -1,16 +1,16 @@
+import uuid
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-import uuid
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 from app.models.base import UUIDTimestampMixin
 from app.models.users import enum_col
-from sqlalchemy import Index, text 
+
 
 class DeliveryOfferStatus(StrEnum):
     PENDING = "pending"

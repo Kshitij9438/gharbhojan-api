@@ -1,19 +1,19 @@
-from collections.abc import AsyncGenerator
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 import hashlib
 import hmac
 import json
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
-from alembic import command
-from alembic.config import Config
 import httpx
 import pytest
+from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from alembic import command
 from app.core.config import settings
 from app.core.database import Base, get_db
 from app.core.security import create_access_token, hash_password
@@ -254,7 +254,7 @@ async def seed_base(db_session: AsyncSession) -> dict:
     app_rec = KitchenApplication(
         kitchen_id=kitchen.id,
         status=KitchenApplicationStatus.APPROVED,
-        decided_at=datetime.now(timezone.utc),
+        decided_at=datetime.now(UTC),
     )
     item = MenuItem(
         kitchen_id=kitchen.id,

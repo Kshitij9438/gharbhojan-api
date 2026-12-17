@@ -1,6 +1,6 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
 import secrets
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -83,7 +83,7 @@ async def materialize_fulfilment_order(
         order_payment_method = PaymentMethod.UPI
         order_payment_status = PaymentStatus.PAID
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     snap = dict(sub.address_snapshot)
     lat_val = snap.get("lat")
     lng_val = snap.get("lng")

@@ -1,6 +1,6 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import select
 
@@ -357,7 +357,7 @@ async def test_cron_safety_net_sweeps_overdue_orders_and_subscriptions(client, s
         )
     ).json()
 
-    past = datetime.now(timezone.utc) - timedelta(seconds=10)
+    past = datetime.now(UTC) - timedelta(seconds=10)
     ord1 = (await db_session.execute(select(Order).where(Order.id == uuid.UUID(o1["id"])))).scalar_one()
     ord2 = (await db_session.execute(select(Order).where(Order.id == uuid.UUID(o2["id"])))).scalar_one()
     sub_row = (

@@ -1,11 +1,11 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import select
 
 from app.domain.geo import ist_today
-from app.models import Kitchen, KitchenIncident, Order, OrderStatus
+from app.models import KitchenIncident, Order, OrderStatus
 from app.workers.tasks import expire_unaccepted_order, expire_unpaid_order
 from tests.conftest import sign_upi_webhook
 
@@ -203,7 +203,7 @@ async def test_ist_service_date_capacity_and_timeout_workers(client, seed_base, 
 
     # Force acceptance deadline in past -> worker auto-rejects & records KitchenIncident
     ord1 = (await db_session.execute(select(Order).where(Order.id == uuid.UUID(order1_id)))).scalar_one()
-    ord1.acceptance_deadline_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    ord1.acceptance_deadline_at = datetime.now(UTC) - timedelta(seconds=5)
     await db_session.commit()
 
     assert await expire_unaccepted_order({"redis": fake_arq}, order1_id) == "rejected"
@@ -213,7 +213,7 @@ async def test_ist_service_date_capacity_and_timeout_workers(client, seed_base, 
     # Accept order3, force payment deadline in past -> worker auto-cancels
     await client.post(f"/orders/{order3_id}/kitchen/accept", headers=kit_h)
     ord3 = (await db_session.execute(select(Order).where(Order.id == uuid.UUID(order3_id)))).scalar_one()
-    ord3.payment_deadline_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    ord3.payment_deadline_at = datetime.now(UTC) - timedelta(seconds=5)
     await db_session.commit()
 
     assert await expire_unpaid_order({"redis": fake_arq}, order3_id) == "expired"

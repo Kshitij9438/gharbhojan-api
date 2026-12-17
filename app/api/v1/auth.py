@@ -2,6 +2,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -12,7 +13,7 @@ from app.core.security import (
     require_roles,
     verify_password,
 )
-from app.models import CustomerAddress, User, UserRole
+from app.models import AccountStatus, CustomerAddress, User, UserRole
 from app.schemas.patch3 import UserProfileUpdate
 from app.schemas.slice1 import (
     AddressCreate,
@@ -39,6 +40,11 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
     if existing:
         raise HTTPException(status_code=409, detail="Phone number already registered")
 
+    if body.email is not None:
+        email_conflict = (await db.execute(select(User).where(User.email == body.email))).scalar_one_or_none()
+        if email_conflict:
+            raise HTTPException(status_code=409, detail="Email is already registered")
+
     user = User(
         full_name=body.full_name,
         phone=body.phone,
@@ -47,9 +53,13 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
         password_hash=hash_password(body.password),
     )
     db.add(user)
-    await db.commit()
-    await db.refresh(user)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Phone number or email is already registered") from exc
 
+    await db.refresh(user)
     return TokenResponse(access_token=create_access_token(user.id, user.role), user=UserOut.model_validate(user))
 
 
@@ -58,6 +68,11 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)):
     user = (await db.execute(select(User).where(User.phone == body.phone))).scalar_one_or_none()
     if not user or not user.password_hash or not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid phone or password")
+    if user.status != AccountStatus.ACTIVE:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Account is {user.status.value} and cannot sign in",
+        )
 
     return TokenResponse(access_token=create_access_token(user.id, user.role), user=UserOut.model_validate(user))
 
@@ -84,7 +99,12 @@ async def update_my_profile(
 
     for field, value in updates.items():
         setattr(user, field, value)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Email is already in use") from exc
+
     await db.refresh(user)
     return user
 

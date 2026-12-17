@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -25,7 +25,7 @@ from app.models import (
 
 
 async def seed():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     next_year = ist_today() + timedelta(days=365)
 
     async with AsyncSessionLocal() as db:

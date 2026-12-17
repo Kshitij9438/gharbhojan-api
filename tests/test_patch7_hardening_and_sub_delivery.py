@@ -1,6 +1,6 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import delete, select
 
@@ -169,7 +169,7 @@ async def test_force_cancel_undeliverable_blocked_partner_suspension_mid_deliver
     # Offer #1 expires -> same partner gets retry offer #2 (instead of dead-ending)
     offer1 = (await client.get("/delivery/offers", headers=dp_h)).json()[0]
     o1_row = (await db_session.execute(select(DeliveryOffer).where(DeliveryOffer.id == uuid.UUID(offer1["id"])))).scalar_one()
-    o1_row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    o1_row.expires_at = datetime.now(UTC) - timedelta(seconds=5)
     await db_session.commit()
 
     assert await expire_delivery_offer({"redis": fake_arq}, offer1["id"]) == "expired_and_retried"

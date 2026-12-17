@@ -17,9 +17,9 @@
 | Event | Ledger Entry Type | Gross | Commission | Net | Idempotency Key Pattern |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | One-time order `delivered` | `order_payout` | `order.subtotal` | `subtotal * commission_rate_snapshot` | `gross - commission` | `order_delivery:{order.id}` |
-| Subscription meal `delivered` (`full_plan` or `per_meal`) | `customer_meal_subscription` | `sub.price_snapshot / N` (full_plan) or `order.subtotal` (per_meal) | `gross * commission_rate_snapshot` | `gross - commission` | `sub_meal_earned:{fulfilment.id}` |
+| Subscription meal `delivered` (`full_plan` or `per_meal`) | `customer_meal_subscription` | `sub.price_snapshot / N` (full_plan) or `order.subtotal` (per_meal) | `gross * commission_rate_snapshot` | `gross - commission` | `fulfilment_earned:{fulfilment.id}` |
 | Full-plan subscription UPI verified | *(none)* | — | — | `0.00` | No upfront unearned credit (`ADR-003`). |
-| Support dispute refund (`debit_kitchen=true`) | `adjustment` | `0.00` | `0.00` | Negative reversal capped to earned net | `dispute_reversal:{refund.id}` |
+| Support dispute refund (`debit_kitchen=true`) | `adjustment` | `0.00` | `0.00` | Negative reversal capped to earned net | `refund_reversal:{refund.id}` |
 | Admin manual adjustment (`FR-087`) | `adjustment` | `0.00` | `0.00` | `+/- body.amount` (non-zero) | Audited manual entry |
 | Admin kitchen platform fee (`FR-086`, `FR-089`) | `kitchen_platform_fee` | `body.amount` | `0.00` | `-body.amount` (`payout_status=pending`) | Audited fee charge (separate from meal plans) |
 
@@ -27,7 +27,7 @@
 1. Locks all `KitchenLedgerEntry` rows for `kitchen_id` with `payout_status = pending` (`FOR UPDATE`).
 2. Sums `net_amount` (combining earned order/subscription credits, adjustments, and negative platform-fee entries).
 3. Rejects (`409`) if no pending entries exist or if net pending balance `<= 0`.
-4. Creates `KitchenPayout` with unique `provider_reference`, links `entry.payout_id`, marks fee entries `deducted` and credit/adjustment entries `settled`, and records an audit log.
+4. Creates `KitchenPayout` with unique `provider_reference` (`409` on duplicate), links `entry.payout_id`, marks fee entries `deducted` and credit/adjustment entries `settled`, and records an audit log.
 
 ---
 

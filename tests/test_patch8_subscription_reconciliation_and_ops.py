@@ -1,6 +1,6 @@
+import uuid
 from datetime import datetime, time, timedelta
 from decimal import Decimal
-import uuid
 
 from sqlalchemy import select
 
@@ -212,20 +212,19 @@ async def test_operating_hours_validation_fail_closed_and_assignment_history_pre
     assert (await client.get(f"/orders/{o['id']}", headers=adm_h)).json()["status"] == OrderStatus.READY_FOR_PICKUP.value
 
     # Provision a 2nd partner, bring online -> accepts & completes; both assignment rows exist in DB
-    p2 = (
-        await client.post(
-            "/admin/users",
-            headers=adm_h,
-            json={
-                "role": "delivery",
-                "full_name": "Second Rider",
-                "phone": "9777788888",
-                "password": "Password123!",
-                "vehicle_type": "Bike",
-                "vehicle_number": "KA-01-BB-1111",
-            },
-        )
-    ).json()
+    p2_resp = await client.post(
+        "/admin/users",
+        headers=adm_h,
+        json={
+            "role": "delivery",
+            "full_name": "Second Rider",
+            "phone": "9777788888",
+            "password": "Password123!",
+            "vehicle_type": "Bike",
+            "vehicle_number": "KA-01-BB-1111",
+        },
+    )
+    assert p2_resp.status_code == 201
     p2_tok = (await client.post("/auth/login", json={"phone": "9777788888", "password": "Password123!"})).json()["access_token"]
     p2_h = {"Authorization": f"Bearer {p2_tok}"}
     await client.patch("/delivery/availability", headers=p2_h, json={"is_online": True})

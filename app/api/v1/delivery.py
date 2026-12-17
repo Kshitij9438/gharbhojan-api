@@ -1,6 +1,6 @@
-from datetime import datetime, timezone
-from decimal import Decimal
 import uuid
+from datetime import UTC, datetime
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
@@ -11,7 +11,12 @@ from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.core.security import require_roles
 from app.domain.config import get_or_create_platform_config
-from app.domain.dispatch import dispatch_next_delivery_offer, dispatch_waiting_orders
+from app.domain.dispatch import (
+    DeferredJob,
+    dispatch_next_delivery_offer,
+    dispatch_waiting_orders,
+    enqueue_deferred_jobs,
+)
 from app.domain.ledger import credit_order_delivery, credit_subscription_meal_earned
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.domain.subscriptions import maybe_complete_subscription
@@ -64,16 +69,18 @@ async def set_availability(
 
     dispatched = 0
     notifs: list[Notification] = []
+    deferred_jobs: list[DeferredJob] = []
     if profile.is_online:
         cfg = await get_or_create_platform_config(db)
         dispatched = await dispatch_waiting_orders(
             db,
             cfg=cfg,
-            arq_pool=request.app.state.arq,
             out_notifications=notifs,
+            out_deferred_jobs=deferred_jobs,
         )
 
     await db.commit()
+    await enqueue_deferred_jobs(request.app.state.arq, deferred_jobs)
     await enqueue_push_deliveries(request.app.state.arq, notifs)
     return {"is_online": profile.is_online, "dispatched_orders": dispatched}
 
@@ -83,7 +90,7 @@ async def list_pending_offers(
     partner: User = Depends(require_roles(UserRole.DELIVERY)),
     db: AsyncSession = Depends(get_db),
 ):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     rows = (
         await db.execute(
             select(DeliveryOffer, Order, Kitchen)
@@ -125,7 +132,7 @@ async def accept_offer(
     partner: User = Depends(require_roles(UserRole.DELIVERY)),
     db: AsyncSession = Depends(get_db),
 ):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     offer = (
         await db.execute(
             select(DeliveryOffer)
@@ -216,20 +223,22 @@ async def reject_offer(
         raise HTTPException(status_code=409, detail="Offer is no longer pending")
 
     offer.status = DeliveryOfferStatus.REJECTED
-    offer.responded_at = datetime.now(timezone.utc)
+    offer.responded_at = datetime.now(UTC)
 
     order = (await db.execute(select(Order).where(Order.id == offer.order_id).with_for_update())).scalar_one()
     cfg = await get_or_create_platform_config(db)
 
     notifs: list[Notification] = []
+    deferred_jobs: list[DeferredJob] = []
     await dispatch_next_delivery_offer(
         db,
         order=order,
         cfg=cfg,
-        arq_pool=request.app.state.arq,
         out_notifications=notifs,
+        out_deferred_jobs=deferred_jobs,
     )
     await db.commit()
+    await enqueue_deferred_jobs(request.app.state.arq, deferred_jobs)
     await enqueue_push_deliveries(request.app.state.arq, notifs)
     return {"status": "rejected_and_requeued"}
 
@@ -259,7 +268,7 @@ async def mark_picked_up(
     if order.status != OrderStatus.PARTNER_ASSIGNED:
         raise HTTPException(status_code=409, detail=f"Cannot pick up order in state '{order.status}'")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     assignment.picked_up_at = now
     order.status = OrderStatus.PICKED_UP
     db.add(
@@ -311,7 +320,7 @@ async def mark_delivered(
     if order.status != OrderStatus.PICKED_UP:
         raise HTTPException(status_code=409, detail="Order must be picked up before marking delivered")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     assignment.delivered_at = now
     if order.payment_method == PaymentMethod.COD:
         assignment.cod_collected = True
@@ -403,16 +412,18 @@ async def mark_delivered(
     await db.flush()
 
     notifs: list[Notification] = [notif]
+    deferred_jobs: list[DeferredJob] = []
     if profile.is_online:
         cfg = await get_or_create_platform_config(db)
         await dispatch_waiting_orders(
             db,
             cfg=cfg,
-            arq_pool=request.app.state.arq,
             out_notifications=notifs,
+            out_deferred_jobs=deferred_jobs,
         )
 
     await db.commit()
+    await enqueue_deferred_jobs(request.app.state.arq, deferred_jobs)
     await enqueue_push_deliveries(request.app.state.arq, notifs)
     return {"order_id": str(order.id), "status": order.status.value}
 
@@ -444,7 +455,7 @@ async def report_undeliverable(
     if order.status not in (OrderStatus.PARTNER_ASSIGNED, OrderStatus.PICKED_UP):
         raise HTTPException(status_code=409, detail="Order is not in an active delivery state")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     assignment.failed_at = now
     assignment.failure_reason = body.reason
     order.status = OrderStatus.UNDELIVERABLE
@@ -472,6 +483,7 @@ async def report_undeliverable(
     await db.flush()
 
     notifs: list[Notification] = [notif]
+    deferred_jobs: list[DeferredJob] = []
     profile = (
         await db.execute(select(DeliveryPartnerProfile).where(DeliveryPartnerProfile.user_id == partner.id))
     ).scalar_one_or_none()
@@ -480,11 +492,12 @@ async def report_undeliverable(
         await dispatch_waiting_orders(
             db,
             cfg=cfg,
-            arq_pool=request.app.state.arq,
             out_notifications=notifs,
+            out_deferred_jobs=deferred_jobs,
         )
 
     await db.commit()
+    await enqueue_deferred_jobs(request.app.state.arq, deferred_jobs)
     await enqueue_push_deliveries(request.app.state.arq, notifs)
     return {"order_id": str(order.id), "status": order.status.value}
 

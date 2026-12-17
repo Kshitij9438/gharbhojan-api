@@ -1,7 +1,7 @@
 [project]
 name = "gharbhojan-api"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "FastAPI backend for GharBhojan — a hyperlocal home-kitchen marketplace with managed delivery and meal subscriptions."
 authors = [
     { name = "Kshitij Shekhar", email = "kshekhar.bit@gmail.com" }
 ]
@@ -19,21 +19,41 @@ dependencies = [
     "uvicorn[standard]>=0.57.0",
 ]
 
-[project.scripts]
-gharbhojan-api = "gharbhojan_api:main"
-
-[build-system]
-requires = ["uv_build>=0.12.8,<0.13.0"]
-build-backend = "uv_build"
-
 [dependency-groups]
 dev = [
+    "bandit>=1.8.0",
     "httpx>=0.29.0",
+    "mypy>=1.14.0",
+    "pip-audit>=2.7.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.9.0",
 ]
+
 [tool.pytest.ini_options]
+pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
+ignore = ["B008", "E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106", "S608"]
+"scripts/*" = ["S105", "S106"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = false
+warn_unused_ignores = true
+ignore_missing_imports = true
+exclude = ["alembic/versions"]

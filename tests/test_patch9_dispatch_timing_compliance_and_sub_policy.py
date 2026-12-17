@@ -1,6 +1,6 @@
-from datetime import datetime, time, timedelta, timezone
-from decimal import Decimal
 import uuid
+from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
 
 from sqlalchemy import select
 
@@ -9,7 +9,6 @@ from app.models import (
     Kitchen,
     KitchenIncident,
     Order,
-    OrderStatus,
     PaymentStatus,
     SubscriptionFulfilment,
     SubscriptionStatus,
@@ -83,7 +82,7 @@ async def test_auto_dispatch_respects_slot_window_hours_and_no_sub_timeout_incid
 
     # Force acceptance timeout on Lunch subscription order -> refunds ₹150, does NOT create KitchenIncident!
     ord_row = (await db_session.execute(select(Order).where(Order.id == uuid.UUID(lunch_f["order_id"])))).scalar_one()
-    ord_row.acceptance_deadline_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    ord_row.acceptance_deadline_at = datetime.now(UTC) - timedelta(seconds=5)
     await db_session.commit()
 
     assert await expire_unaccepted_order({"redis": fake_arq}, lunch_f["order_id"]) == "rejected"
@@ -265,7 +264,7 @@ async def test_fssai_compliance_queue_per_meal_upi_expiry_and_no_refund_force_ca
     assert pay["fulfilment"]["payment_deadline_at"] is not None
 
     f_row = (await db_session.execute(select(SubscriptionFulfilment).where(SubscriptionFulfilment.id == uuid.UUID(fid)))).scalar_one()
-    f_row.payment_deadline_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    f_row.payment_deadline_at = datetime.now(UTC) - timedelta(seconds=5)
     await db_session.commit()
 
     assert await expire_unpaid_fulfilment({"redis": fake_arq}, fid) == "expired"

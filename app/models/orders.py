@@ -1,20 +1,20 @@
-from datetime import date,datetime
+import uuid
+from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
-import uuid
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     func,
-    CheckConstraint,
-    Date,
-    Index,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID

@@ -1,7 +1,7 @@
-from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
 import secrets
 import uuid
+from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
@@ -205,7 +205,7 @@ async def update_or_resolve_ticket(
     ticket.assigned_staff_id = staff.id
     ticket.resolution_note = body.resolution_note
     if body.status == TicketStatus.RESOLVED:
-        ticket.resolved_at = datetime.now(timezone.utc)
+        ticket.resolved_at = datetime.now(UTC)
 
     record_audit(
         db,

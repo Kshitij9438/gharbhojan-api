@@ -1,9 +1,10 @@
-from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
 import uuid
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -11,7 +12,7 @@ from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import hash_password, require_roles
 from app.domain.config import get_or_create_platform_config
-from app.domain.dispatch import dispatch_next_delivery_offer
+from app.domain.dispatch import DeferredJob, dispatch_next_delivery_offer, enqueue_deferred_jobs
 from app.domain.geo import is_fssai_valid, ist_today
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
@@ -217,7 +218,12 @@ async def create_locality(
 ):
     locality = Locality(**body.model_dump())
     db.add(locality)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Locality already exists in this city") from exc
+
     record_audit(
         db,
         actor=admin,
@@ -226,7 +232,12 @@ async def create_locality(
         target_id=str(locality.id),
         details={"city": locality.city, "name": locality.name},
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Locality already exists in this city") from exc
+
     await db.refresh(locality)
     return locality
 
@@ -296,6 +307,11 @@ async def provision_user(
     if existing:
         raise HTTPException(status_code=409, detail="Phone number already registered")
 
+    if body.email is not None:
+        email_conflict = (await db.execute(select(User).where(User.email == body.email))).scalar_one_or_none()
+        if email_conflict:
+            raise HTTPException(status_code=409, detail="Email is already registered")
+
     new_user = User(
         role=body.role,
         full_name=body.full_name,
@@ -304,9 +320,13 @@ async def provision_user(
         password_hash=hash_password(body.password),
     )
     db.add(new_user)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Phone number or email is already registered") from exc
 
-    if body.role == UserRole.DELIVERY:
+    if body.role == UserRole.DELIVERY and body.vehicle_type and body.vehicle_number:
         db.add(
             DeliveryPartnerProfile(
                 user_id=new_user.id,
@@ -326,7 +346,12 @@ async def provision_user(
         target_id=str(new_user.id),
         details={"role": new_user.role.value, "phone": new_user.phone},
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Phone number or email is already registered") from exc
+
     await db.refresh(new_user)
     return new_user
 
@@ -368,7 +393,8 @@ async def update_user_status(
     target.status = body.status
     audit_details: dict[str, str] = {"old_status": old_status.value, "new_status": body.status.value}
     notifs: list[Notification] = []
-    now = datetime.now(timezone.utc)
+    deferred_jobs: list[DeferredJob] = []
+    now = datetime.now(UTC)
 
     if target.role == UserRole.DELIVERY and body.status != AccountStatus.ACTIVE:
         profile = (
@@ -397,7 +423,11 @@ async def update_user_status(
             ).scalar_one_or_none()
             if o_row and o_row.status == OrderStatus.READY_FOR_PICKUP:
                 await dispatch_next_delivery_offer(
-                    db, order=o_row, cfg=cfg, arq_pool=request.app.state.arq, out_notifications=notifs
+                    db,
+                    order=o_row,
+                    cfg=cfg,
+                    out_notifications=notifs,
+                    out_deferred_jobs=deferred_jobs,
                 )
 
         active_assignments = (
@@ -432,7 +462,11 @@ async def update_user_status(
                     )
                 )
                 await dispatch_next_delivery_offer(
-                    db, order=order, cfg=cfg, arq_pool=request.app.state.arq, out_notifications=notifs
+                    db,
+                    order=order,
+                    cfg=cfg,
+                    out_notifications=notifs,
+                    out_deferred_jobs=deferred_jobs,
                 )
                 audit_details["requeued_order_id"] = str(order.id)
             elif order.status == OrderStatus.PICKED_UP:
@@ -482,6 +516,7 @@ async def update_user_status(
         details=audit_details,
     )
     await db.commit()
+    await enqueue_deferred_jobs(request.app.state.arq, deferred_jobs)
     await enqueue_push_deliveries(request.app.state.arq, notifs)
     await db.refresh(target)
     return target
@@ -536,7 +571,7 @@ async def review_verification_document(
 
     doc.verification_status = body.status
     doc.reviewed_by = admin.id
-    doc.reviewed_at = datetime.now(timezone.utc)
+    doc.reviewed_at = datetime.now(UTC)
 
     record_audit(
         db,
@@ -623,7 +658,7 @@ async def decide_kitchen_application(
     app_record.status = body.status
     app_record.review_note = body.reason
     app_record.reviewer_id = admin.id
-    app_record.decided_at = datetime.now(timezone.utc)
+    app_record.decided_at = datetime.now(UTC)
 
     kitchen.application_status = body.status
     kitchen.is_active = body.status == KitchenApplicationStatus.APPROVED
@@ -775,7 +810,7 @@ async def suspend_or_reinstate_kitchen(
                 status_code=422,
                 detail="Cannot reinstate kitchen with an expired FSSAI licence",
             )
-        kitchen.penalty_reset_at = datetime.now(timezone.utc)
+        kitchen.penalty_reset_at = datetime.now(UTC)
 
     kitchen.is_active = is_active
     if not is_active:

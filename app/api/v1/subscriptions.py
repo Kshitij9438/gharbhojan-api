@@ -1,7 +1,7 @@
-from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
 import secrets
 import uuid
+from datetime import UTC, date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
@@ -264,7 +264,7 @@ async def subscribe_to_plan(
     if not is_fssai_valid(kitchen.fssai_valid_until):
         raise HTTPException(status_code=400, detail="Kitchen FSSAI licence has expired")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     active_subs = (
         await db.execute(
             select(func.count(CustomerSubscription.id)).where(
@@ -391,7 +391,7 @@ async def retry_subscription_payment(
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     sub = (
         await db.execute(
             select(CustomerSubscription)
@@ -514,7 +514,7 @@ async def pay_per_meal_fulfilment(
     if fulfilment.payment_status in (PaymentStatus.PAID, PaymentStatus.COD_SELECTED):
         raise HTTPException(status_code=409, detail="Payment already confirmed for this meal")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     cfg = await get_or_create_platform_config(db)
     provider_ref: str | None = None
 

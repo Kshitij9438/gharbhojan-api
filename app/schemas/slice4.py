@@ -1,6 +1,6 @@
+import uuid
 from datetime import date, datetime
 from decimal import Decimal
-import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -14,7 +14,8 @@ from app.models.operations import (
     TicketCategory,
     TicketStatus,
 )
-from app.models.orders import PaymentMethod, PaymentStatus 
+from app.models.orders import PaymentMethod, PaymentStatus
+
 VALID_WEEKDAYS = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
 
 class ORMBase(BaseModel):

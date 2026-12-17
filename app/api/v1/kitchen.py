@@ -1,5 +1,5 @@
-from datetime import datetime, timezone
 import uuid
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
@@ -108,6 +108,15 @@ async def attach_document(
     if not app_record:
         raise HTTPException(status_code=404, detail="Kitchen application not found")
 
+    if app_record.status not in (
+        KitchenApplicationStatus.DRAFT,
+        KitchenApplicationStatus.CORRECTION_REQUIRED,
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot attach documents to application in status '{app_record.status.value}'",
+        )
+
     doc = VerificationDocument(application_id=app_record.id, **body.model_dump())
     db.add(doc)
     await db.commit()
@@ -134,7 +143,7 @@ async def submit_application(
         KitchenApplicationStatus.DRAFT,
         KitchenApplicationStatus.CORRECTION_REQUIRED,
     ):
-        raise HTTPException(status_code=409, detail=f"Cannot submit application from status '{app_record.status}'")
+        raise HTTPException(status_code=409, detail=f"Cannot submit application from status '{app_record.status.value}'")
 
     docs = (
         await db.execute(
@@ -148,7 +157,7 @@ async def submit_application(
             detail=f"Missing mandatory verification documents: {sorted(d.value for d in missing)}",
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     app_record.status = KitchenApplicationStatus.SUBMITTED
     app_record.submitted_at = now
     kitchen.application_status = KitchenApplicationStatus.SUBMITTED

@@ -1,6 +1,6 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import select
 
@@ -259,7 +259,7 @@ async def test_rider_privacy_retried_offer_view_outbox_sweep_quote_dispute_and_n
 
     offer1 = (await client.get("/delivery/offers", headers=dp_h)).json()[0]
     o1_row = (await db_session.execute(select(DeliveryOffer).where(DeliveryOffer.id == uuid.UUID(offer1["id"])))).scalar_one()
-    o1_row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    o1_row.expires_at = datetime.now(UTC) - timedelta(seconds=5)
     await db_session.commit()
     await expire_delivery_offer({"redis": fake_arq}, offer1["id"])
 
@@ -290,7 +290,7 @@ async def test_rider_privacy_retried_offer_view_outbox_sweep_quote_dispute_and_n
     # Clear fake_arq to simulate Redis outage between commit and enqueue, then backdate created_at
     fake_arq.jobs.clear()
     r_row = (await db_session.execute(select(Refund).where(Refund.id == uuid.UUID(refund_id)))).scalar_one()
-    r_row.created_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    r_row.created_at = datetime.now(UTC) - timedelta(seconds=30)
 
     n_row = await create_notification(
         db_session,
@@ -300,7 +300,7 @@ async def test_rider_privacy_retried_offer_view_outbox_sweep_quote_dispute_and_n
         body="Testing stuck push sweep",
         is_transactional=True,
     )
-    n_row.created_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    n_row.created_at = datetime.now(UTC) - timedelta(seconds=30)
     notif_id = n_row.id
     await db_session.commit()
 

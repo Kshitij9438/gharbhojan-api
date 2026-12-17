@@ -10,7 +10,7 @@
 ### First-Time Bootstrap
 ```bash
 # 1. Clone and enter repository
-git clone [https://github.com/Kshitij9438/gharbhojan-api.git](https://github.com/Kshitij9438/gharbhojan-api.git)
+git clone https://github.com/Kshitij9438/gharbhojan-api.git
 cd gharbhojan-api
 
 # 2. Configure environment variables

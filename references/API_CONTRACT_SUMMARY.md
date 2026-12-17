@@ -10,11 +10,11 @@
 | Prefix | Endpoint | Allowed Roles | Key Contract Notes |
 | :--- | :--- | :--- | :--- |
 | `/` | `GET /health` | Public | Returns `{"status": "ok", "postgres": true, "redis": true}` or `503`. |
-| `/auth` | `POST /register`, `POST /login` | Public | Self-register restricted to `customer` and `kitchen` (`403` for staff/delivery). |
+| `/auth` | `POST /register`, `POST /login` | Public | Self-register restricted to `customer` and `kitchen` (`403` for staff/delivery; `409` on duplicate phone or email); login rejects non-active accounts (`403`). |
 | `/auth` | `GET /me`, `PATCH /me` | Any authenticated | `PATCH /me` rejects explicit `null` on non-nullable fields (`422`). |
 | `/auth` | `POST`/`GET`/`PATCH`/`DELETE /addresses` | `customer` | Full customer address CRUD scoped to `user.id`. |
-| `/customer` | `GET /kitchens`, `GET /kitchens/{id}` | Public / `customer` | Haversine radius filter, FSSAI filter, IST capacity hiding, penalty demotion. |
-| `/kitchen` | `POST /application`, `POST /application/documents`, `POST /application/submit` | `kitchen` | Checks coordinates inside locality radius; requires `valid_until` on `fssai_licence`. |
+| `/customer` | `GET /kitchens`, `GET /kitchens/{kitchen_id}/menu` | Public / `customer` | Haversine radius filter, FSSAI filter, IST capacity hiding, penalty demotion. |
+| `/kitchen` | `POST /application`, `POST /application/documents`, `POST /application/submit` | `kitchen` | Checks coordinates inside locality radius; requires `valid_until` on `fssai_licence`; document upload restricted to `draft` / `correction_required` (`409` otherwise). |
 | `/kitchen` | `GET /me`, `PATCH /profile`, `PATCH /ops` | `kitchen` | `PATCH /ops` requires approved & active kitchen; fail-closed hours/days validation. |
 | `/kitchen` | `POST /menu`, `PATCH /menu/{id}`, `PATCH /menu/{id}/availability`, `DELETE /menu/{id}` | `kitchen` | Soft-deactivates (`is_active=false`) to preserve order snapshots; rejects `null` on required fields. |
 | `/orders` | `POST /quote`, `POST ""`, `POST /{id}/cancel`, `POST /{id}/payment/select` | `customer` | Quote previews exact fees & COD eligibility; `POST ""` creates `waiting_acceptance`. |
@@ -28,10 +28,10 @@
 | `/subscriptions` | `GET /plans` | Public | Filters out inactive or FSSAI-expired kitchens. |
 | `/subscriptions` | `POST ""`, `GET /mine`, `POST /{id}/payment/retry`, `POST /{id}/fulfilments/{fid}/pay`, `GET /{id}/refunds`, `POST /{id}/{pause-toggle,skip-next,cancel}` | `customer` | Capacity counts `active` + `pending_payment` + `paused`; skip refunds immediately; resume extends elapsed paused days. |
 | `/ledger` | `GET /kitchen/me` | `kitchen` | Returns `completed_order_count`, gross sales, commission, adjustments, refund reversals, platform fees, pending & settled totals. |
-| `/ledger` | `POST /admin/{platform-fee,adjustment,settle-payout}` | `admin` | All actions audited; settlement requires positive net pending balance. |
+| `/ledger` | `POST /admin/{platform-fee,adjustment,settle-payout}` | `admin` | All actions audited; settlement requires positive net pending balance (`409` on duplicate `provider_reference`). |
 | `/operations` | `POST /orders/{id}/{attribute-undeliverable,dispute-refund,force-cancel}`, `GET /kitchens/{id}/incidents` | `support`, `admin` | `force-cancel` returns `409` on `undeliverable`; `dispute-refund` supports optional kitchen debit. |
 | `/operations` | `POST /orders/{id}/manual-assign-partner` | `admin` | Requires active, online, idle delivery partner and order in `ready_for_pickup`. |
-| `/admin` | `GET /dashboard`, `GET`/`PATCH /config`, `POST`/`PATCH`/`GET /localities` | `admin` (read subset: `support`/`kitchen`/`customer`) | `PATCH /config` enforces `kitchen_incident_suspend_limit > kitchen_incident_warn_limit`. |
+| `/admin` | `GET /dashboard`, `GET`/`PATCH /config`, `POST`/`PATCH`/`GET /localities` | `admin` (read subset: `support`/`kitchen`/`customer`) | `PATCH /config` enforces `kitchen_incident_suspend_limit > kitchen_incident_warn_limit`; duplicate `(city, name)` locality returns `409`. |
 | `/admin` | `POST`/`GET /users`, `PATCH /users/{id}/status` | `admin` | Provisioning restricted to `delivery`/`support`/`admin`; suspension cascades to kitchen or active rider runs. |
 | `/admin` | `GET /kitchen-applications`, `GET /kitchen-applications/{id}/documents`, `POST /documents/{id}/review`, `POST /kitchen-applications/{id}/decision`, `GET /kitchens/compliance-review`, `PATCH /kitchens/{id}/fssai`, `POST /kitchens/{id}/suspend`, `GET /audit-logs` | `admin` | Queue redacts `file_key` & `document_number`; `/documents` endpoint audits every view; `decision=approved` overwrites `fssai_valid_until`. |
 | `/reviews`, `/support` | Customer reviews, support tickets, public/internal notes, case search | Role-scoped | Reviews require `delivered` order (no kitchen replies); internal notes visible to `support`/`admin` only. |

@@ -1,6 +1,6 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
 import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +27,16 @@ from app.models import (
     UserRole,
 )
 
+DeferredJob = tuple[str, tuple[str, ...], int]
+
+
+async def enqueue_deferred_jobs(arq_pool, jobs: list[DeferredJob]) -> None:
+    """Call AFTER db.commit() to avoid enqueuing timers for uncommitted transactions."""
+    if arq_pool is None:
+        return
+    for func_name, args, delay_seconds in jobs:
+        await arq_pool.enqueue_job(func_name, *args, _defer_by=timedelta(seconds=delay_seconds))
+
 
 def _incident_cutoff(kitchen: Kitchen, cfg: PlatformConfig, now: datetime) -> datetime:
     window_start = now - timedelta(days=cfg.incident_window_days)
@@ -44,7 +54,7 @@ async def record_kitchen_incident(
     cfg: PlatformConfig,
 ) -> KitchenIncident:
     """FR-097 & BR-029: Rolling-window reliability tracking; resets on admin reinstatement."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == kitchen_id).with_for_update())).scalar_one()
     cutoff = _incident_cutoff(kitchen, cfg, now)
 
@@ -89,7 +99,7 @@ async def get_penalized_kitchen_ids(
     """Return kitchens currently under an active rolling-window REDUCED_VISIBILITY penalty."""
     if not kitchens:
         return set()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     window_start = now - timedelta(days=cfg.incident_window_days)
     cutoffs = {k.id: _incident_cutoff(k, cfg, now) for k in kitchens}
 
@@ -149,15 +159,15 @@ async def dispatch_next_delivery_offer(
     *,
     order: Order,
     cfg: PlatformConfig,
-    arq_pool=None,
     log_escalation: bool = True,
     out_notifications: list[Notification] | None = None,
+    out_deferred_jobs: list[DeferredJob] | None = None,
 ) -> DeliveryOffer | None:
-    """FR-058, FR-060, FR-091 (Bug 6): Offer to nearest eligible partner; retry expired partners up to limit; alert admins on stall."""
+    """FR-058, FR-060, FR-091: Offer to nearest eligible partner; retry expired partners up to limit; alert admins on stall."""
     if order.status != OrderStatus.READY_FOR_PICKUP:
         return None
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     existing_pending = (
         await db.execute(
             select(DeliveryOffer).where(
@@ -284,12 +294,8 @@ async def dispatch_next_delivery_offer(
     if out_notifications is not None:
         out_notifications.append(partner_notif)
 
-    if arq_pool is not None:
-        await arq_pool.enqueue_job(
-            "expire_delivery_offer",
-            str(offer.id),
-            _defer_by=timedelta(seconds=cfg.delivery_offer_seconds),
-        )
+    if out_deferred_jobs is not None:
+        out_deferred_jobs.append(("expire_delivery_offer", (str(offer.id),), cfg.delivery_offer_seconds))
 
     return offer
 
@@ -298,12 +304,12 @@ async def dispatch_waiting_orders(
     db: AsyncSession,
     *,
     cfg: PlatformConfig,
-    arq_pool=None,
     limit: int = 20,
     out_notifications: list[Notification] | None = None,
+    out_deferred_jobs: list[DeferredJob] | None = None,
 ) -> int:
     """Retry dispatch for READY_FOR_PICKUP orders that currently have no active pending offer."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     orders_with_pending_offer = select(DeliveryOffer.order_id).where(
         DeliveryOffer.status == DeliveryOfferStatus.PENDING,
         DeliveryOffer.expires_at > now,
@@ -331,9 +337,9 @@ async def dispatch_waiting_orders(
             db,
             order=order,
             cfg=cfg,
-            arq_pool=arq_pool,
             log_escalation=False,
             out_notifications=out_notifications,
+            out_deferred_jobs=out_deferred_jobs,
         )
         if offer is not None:
             dispatched += 1

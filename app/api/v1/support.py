@@ -1,6 +1,6 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
 import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
@@ -10,7 +10,7 @@ from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import require_roles
 from app.domain.config import get_or_create_platform_config
-from app.domain.dispatch import dispatch_waiting_orders
+from app.domain.dispatch import DeferredJob, dispatch_waiting_orders, enqueue_deferred_jobs
 from app.domain.ledger import post_dispute_refund_reversal
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.domain.subscriptions import reconcile_failed_subscription_order, remaining_refundable_amount
@@ -106,7 +106,7 @@ async def resolve_undeliverable_order(
         cfg = await get_or_create_platform_config(db)
         customer.cod_failed_count += 1
         if customer.cod_failed_count >= cfg.cod_max_failed_before_suspend:
-            customer.cod_suspended_until = datetime.now(timezone.utc) + timedelta(days=cfg.cod_suspension_days)
+            customer.cod_suspended_until = datetime.now(UTC) + timedelta(days=cfg.cod_suspension_days)
 
     resolution = UndeliverableResolution(
         order_id=order.id,
@@ -332,7 +332,7 @@ async def admin_manual_assign_partner(
     if active_assignment:
         raise HTTPException(status_code=409, detail="Delivery partner already has an active delivery assignment")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     pending_offers = (
         await db.execute(
             select(DeliveryOffer).where(
@@ -413,7 +413,7 @@ async def force_cancel_order(
             detail="Undeliverable orders must be closed via /operations/orders/{order_id}/attribute-undeliverable",
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     prior_status = order.status
     order.status = OrderStatus.CANCELLED
     order.failure_reason = f"Force-cancelled by {staff.role.value}: {body.reason}"
@@ -442,6 +442,7 @@ async def force_cancel_order(
         p.status = PaymentStatus.EXPIRED
 
     notifs: list[Notification] = []
+    deferred_jobs: list[DeferredJob] = []
 
     active_assignment = (
         await db.execute(
@@ -497,7 +498,7 @@ async def force_cancel_order(
             if paid_payment
             else None
         )
-        if not (existing_refund and existing_refund.scalar_one_or_none()):
+        if not (existing_refund and existing_refund.scalars().first()):
             refund = Refund(
                 order_id=order.id,
                 payment_id=paid_payment.id if paid_payment else None,
@@ -568,12 +569,16 @@ async def force_cancel_order(
         if profile and profile.is_online:
             cfg = await get_or_create_platform_config(db)
             await dispatch_waiting_orders(
-                db, cfg=cfg, arq_pool=request.app.state.arq, out_notifications=notifs
+                db,
+                cfg=cfg,
+                out_notifications=notifs,
+                out_deferred_jobs=deferred_jobs,
             )
 
     await db.commit()
     if refund_id:
         await request.app.state.arq.enqueue_job("process_refund", refund_id)
+    await enqueue_deferred_jobs(request.app.state.arq, deferred_jobs)
     await enqueue_push_deliveries(request.app.state.arq, notifs)
 
     return {

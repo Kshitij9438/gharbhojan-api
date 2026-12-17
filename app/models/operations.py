@@ -1,7 +1,7 @@
+import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from enum import StrEnum
-import uuid
 
 from sqlalchemy import (
     Boolean,
@@ -18,8 +18,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 from app.models.base import UUIDTimestampMixin
-from app.models.users import enum_col
 from app.models.orders import PaymentMethod, PaymentStatus
+from app.models.users import enum_col
+
 
 class SubscriptionPlanType(StrEnum):
     DAILY = "daily"

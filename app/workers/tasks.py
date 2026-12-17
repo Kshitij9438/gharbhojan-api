@@ -1,7 +1,7 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
 import secrets
 import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 from arq import cron
 from arq.connections import RedisSettings
@@ -12,8 +12,10 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import (
+    DeferredJob,
     dispatch_next_delivery_offer,
     dispatch_waiting_orders,
+    enqueue_deferred_jobs,
     record_kitchen_incident,
 )
 from app.domain.geo import (
@@ -61,7 +63,7 @@ MAX_OUTBOX_ATTEMPTS = 5
 
 async def deliver_push_notification(ctx, notification_id: str) -> str:
     """FR-090 & FR-093: Deliver push to active user device tokens and track attempt count / status."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     async with AsyncSessionLocal() as db:
         notif = (
             await db.execute(
@@ -106,7 +108,7 @@ async def deliver_push_notification(ctx, notification_id: str) -> str:
 
 async def expire_unaccepted_order(ctx, order_id: str) -> str:
     """FR-037 & FR-097: Auto-reject after 2 minutes; reconcile subscription orders without penalizing kitchen."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     notif_id: str | None = None
     sub_refund_id: str | None = None
     async with AsyncSessionLocal() as db:
@@ -173,7 +175,7 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
 
 async def expire_unpaid_order(ctx, order_id: str) -> str:
     """FR-045 / OQ-002 default: Auto-cancel after 5 minutes if unpaid."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     notif_id: str | None = None
     async with AsyncSessionLocal() as db:
         order = (
@@ -218,7 +220,7 @@ async def expire_unpaid_order(ctx, order_id: str) -> str:
 
 async def expire_unpaid_subscription(ctx, subscription_id: str) -> str:
     """Expire abandoned pending_payment subscriptions to release plan capacity."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     notif_id: str | None = None
     async with AsyncSessionLocal() as db:
         sub = (
@@ -276,7 +278,7 @@ async def expire_unpaid_subscription(ctx, subscription_id: str) -> str:
 
 async def expire_unpaid_fulfilment(ctx, fulfilment_id: str) -> str:
     """Expire abandoned per-meal UPI payment intents after upi_payment_seconds."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     notif_id: str | None = None
     async with AsyncSessionLocal() as db:
         sub_id = (
@@ -341,8 +343,9 @@ async def expire_unpaid_fulfilment(ctx, fulfilment_id: str) -> str:
 
 async def expire_delivery_offer(ctx, offer_id: str) -> str:
     """FR-060: On partner offer timeout, expire offer and retry next eligible partner."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     partner_notifs: list[Notification] = []
+    deferred_jobs: list[DeferredJob] = []
     async with AsyncSessionLocal() as db:
         offer = (
             await db.execute(
@@ -363,11 +366,12 @@ async def expire_delivery_offer(ctx, offer_id: str) -> str:
             db,
             order=order,
             cfg=cfg,
-            arq_pool=ctx.get("redis"),
             out_notifications=partner_notifs,
+            out_deferred_jobs=deferred_jobs,
         )
         await db.commit()
 
+    await enqueue_deferred_jobs(ctx.get("redis"), deferred_jobs)
     if ctx.get("redis"):
         for n in partner_notifs:
             if n.push_eligible:
@@ -377,7 +381,7 @@ async def expire_delivery_offer(ctx, offer_id: str) -> str:
 
 async def process_refund(ctx, refund_id: str) -> str:
     """FR-048, FR-070, FR-072: Execute refund via provider adapter, track attempts & notify customer."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     notif_id: str | None = None
     async with AsyncSessionLocal() as db:
         refund = (
@@ -704,7 +708,7 @@ async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict
     NFR-004 & Postgres-as-outbox: Periodic safety net for overdue timers, waiting dispatch,
     slot-windowed auto-dispatch, missed meals, and orphaned INITIATED refunds / QUEUED pushes.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     outbox_cutoff = now - timedelta(seconds=outbox_min_age_seconds)
 
     async with AsyncSessionLocal() as db:
@@ -823,15 +827,17 @@ async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict
             counts["unpaid_fulfilments"] += 1
 
     dispatch_notifs: list[Notification] = []
+    dispatch_deferred_jobs: list[DeferredJob] = []
     async with AsyncSessionLocal() as db:
         cfg = await get_or_create_platform_config(db)
         counts["waiting_orders_dispatched"] = await dispatch_waiting_orders(
             db,
             cfg=cfg,
-            arq_pool=ctx.get("redis"),
             out_notifications=dispatch_notifs,
+            out_deferred_jobs=dispatch_deferred_jobs,
         )
         await db.commit()
+    await enqueue_deferred_jobs(ctx.get("redis"), dispatch_deferred_jobs)
     if ctx.get("redis"):
         for n in dispatch_notifs:
             if n.push_eligible:

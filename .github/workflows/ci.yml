@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: gharbhojan
+          POSTGRES_PASSWORD: gharbhojan_dev_password
+          POSTGRES_DB: gharbhojan
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gharbhojan -d gharbhojan"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://gharbhojan:gharbhojan_dev_password@localhost:5432/gharbhojan
+      REDIS_URL: redis://localhost:6379/0
+      JWT_SECRET: ci-test-jwt-secret-key-at-least-32-chars-long
+      UPI_WEBHOOK_SECRET: ci-test-upi-webhook-secret-key
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      - name: Type check (mypy)
+        run: uv run mypy app
+
+      - name: Security scan (bandit)
+        run: uv run bandit -r app -ll
+
+      - name: Dependency audit (pip-audit)
+        run: uv run pip-audit
+
+      - name: Verify Alembic upgrade & rollback round-trip
+        run: |
+          uv run alembic upgrade head
+          uv run alembic downgrade -1
+          uv run alembic upgrade head
+
+      - name: Run integration test suite
+        run: uv run pytest -v

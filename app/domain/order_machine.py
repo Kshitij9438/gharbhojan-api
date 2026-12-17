@@ -1,5 +1,4 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from datetime import UTC, datetime, timedelta
 
 from app.models.orders import Order, OrderStatus, PaymentMethod, PaymentStatus, PlatformConfig
 from app.models.users import User
@@ -14,7 +13,7 @@ class DomainRuleError(Exception):
 
 
 def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def customer_cancel_before_acceptance(order: Order, now: datetime) -> None:

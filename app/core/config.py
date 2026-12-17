@@ -13,4 +13,4 @@ class Settings(BaseSettings):
     upi_webhook_secret: str = Field(min_length=16)
 
 
-settings = Settings()
+settings = Settings()  # type: ignore[call-arg]

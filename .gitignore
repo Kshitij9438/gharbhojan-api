@@ -9,11 +9,11 @@ wheels/
 # Virtual environments
 .venv
 
-# Environment variables
-.env
-
 # Local secrets & caches
 .env
 .env.*
 !.env.example
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage

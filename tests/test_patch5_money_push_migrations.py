@@ -1,6 +1,6 @@
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import select, text
 
@@ -132,7 +132,7 @@ async def test_pending_subscription_expiry_frees_capacity_and_retry_works(client
     sub_row = (
         await db_session.execute(select(CustomerSubscription).where(CustomerSubscription.id == uuid.UUID(sub1["id"])))
     ).scalar_one()
-    sub_row.payment_deadline_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    sub_row.payment_deadline_at = datetime.now(UTC) - timedelta(seconds=5)
     await db_session.commit()
 
     assert await expire_unpaid_subscription({"redis": fake_arq}, sub1["id"]) == "expired"

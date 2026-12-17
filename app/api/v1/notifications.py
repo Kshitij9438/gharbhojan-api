@@ -1,8 +1,10 @@
-from datetime import datetime, timezone
 import uuid
+from datetime import UTC, datetime
+from typing import Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -106,7 +108,7 @@ async def mark_notification_read(
 
     if not notif.is_read:
         notif.is_read = True
-        notif.read_at = datetime.now(timezone.utc)
+        notif.read_at = datetime.now(UTC)
         await db.commit()
         await db.refresh(notif)
     return notif
@@ -117,11 +119,14 @@ async def mark_all_read(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    now = datetime.now(timezone.utc)
-    res = await db.execute(
-        update(Notification)
-        .where(Notification.user_id == user.id, Notification.is_read.is_(False))
-        .values(is_read=True, read_at=now)
+    now = datetime.now(UTC)
+    res = cast(
+        CursorResult[Any],
+        await db.execute(
+            update(Notification)
+            .where(Notification.user_id == user.id, Notification.is_read.is_(False))
+            .values(is_read=True, read_at=now)
+        ),
     )
     await db.commit()
     return {"marked_read": res.rowcount}

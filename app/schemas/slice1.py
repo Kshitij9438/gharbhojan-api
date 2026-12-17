@@ -1,12 +1,12 @@
+import uuid
 from datetime import date, datetime
 from decimal import Decimal
-import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models import AccountStatus, DocumentType, FoodCategory, KitchenApplicationStatus, UserRole
-from pydantic  import field_validator  
 from app.domain.geo import WEEKDAY_NAMES, validate_operating_hours
+from app.models import AccountStatus, DocumentType, FoodCategory, KitchenApplicationStatus, UserRole
+
 
 class ORMBase(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -39,9 +39,8 @@ class UserOut(ORMBase):
 
 class TokenResponse(BaseModel):
     access_token: str
-    token_type: str = "bearer"
+    token_type: str = "bearer"  # noqa: S105
     user: UserOut
-
 
 class AddressCreate(BaseModel):
     label: str = Field(min_length=1, max_length=50)

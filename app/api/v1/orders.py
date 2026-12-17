@@ -1,7 +1,7 @@
-from datetime import timedelta
-from decimal import Decimal, ROUND_HALF_UP
 import secrets
 import uuid
+from datetime import timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
@@ -12,7 +12,12 @@ from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
 from app.domain.config import get_or_create_platform_config
-from app.domain.dispatch import dispatch_next_delivery_offer, record_kitchen_incident
+from app.domain.dispatch import (
+    DeferredJob,
+    dispatch_next_delivery_offer,
+    enqueue_deferred_jobs,
+    record_kitchen_incident,
+)
 from app.domain.geo import (
     WEEKDAY_NAMES,
     extract_slot_time,
@@ -1058,14 +1063,16 @@ async def mark_ready_for_pickup(
     )
     cfg = await get_or_create_platform_config(db)
     notifs: list[Notification] = []
+    deferred_jobs: list[DeferredJob] = []
     await dispatch_next_delivery_offer(
         db,
         order=order,
         cfg=cfg,
-        arq_pool=request.app.state.arq,
         out_notifications=notifs,
+        out_deferred_jobs=deferred_jobs,
     )
     await db.commit()
+    await enqueue_deferred_jobs(request.app.state.arq, deferred_jobs)
     await enqueue_push_deliveries(request.app.state.arq, notifs)
     return _serialize_order(await _load_order_full(db, order.id), owner.role)
 
