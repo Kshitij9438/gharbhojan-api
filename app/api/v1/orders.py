@@ -41,7 +41,11 @@ from app.domain.order_machine import (
     utcnow,
     validate_cod_eligibility,
 )
-from app.domain.subscriptions import reconcile_failed_subscription_order
+from app.domain.subscriptions import (
+    reconcile_failed_subscription_order,
+    remaining_refundable_amount,
+    remaining_target_refundable_amount,
+)
 from app.models import (
     CustomerAddress,
     DeliveryAssignment,
@@ -130,6 +134,17 @@ async def _assert_kitchen_owns_order(db: AsyncSession, owner: User, order: Order
     if not kitchen or kitchen.id != order.kitchen_id:
         raise HTTPException(status_code=403, detail="You do not have access to this order")
     return kitchen
+
+
+def _assert_kitchen_active_and_compliant(kitchen: Kitchen, action: str) -> None:
+    """FR-010, FR-011, NFR-018, Bug 6: Suspended or FSSAI-lapsed kitchens cannot accept, prepare, or dispatch."""
+    if kitchen.application_status != KitchenApplicationStatus.APPROVED or not kitchen.is_active:
+        raise HTTPException(status_code=403, detail=f"Suspended or inactive kitchen cannot {action}")
+    if not is_fssai_valid(kitchen.fssai_valid_until):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Kitchen with missing or expired FSSAI licence cannot {action}",
+        )
 
 
 @router.post("/quote", response_model=OrderQuoteOut)
@@ -706,15 +721,7 @@ async def accept_order(
 ):
     order = await _load_order(db, order_id, for_update=True)
     kitchen = await _assert_kitchen_owns_order(db, owner, order)
-
-    # FR-010, FR-011, NFR-018: Suspended or FSSAI-lapsed kitchens cannot accept pending orders
-    if kitchen.application_status != KitchenApplicationStatus.APPROVED or not kitchen.is_active:
-        raise HTTPException(status_code=403, detail="Suspended or inactive kitchen cannot accept orders")
-    if not is_fssai_valid(kitchen.fssai_valid_until):
-        raise HTTPException(
-            status_code=403,
-            detail="Kitchen with missing or expired FSSAI licence cannot accept orders",
-        )
+    _assert_kitchen_active_and_compliant(kitchen, "accept orders")
 
     cfg = await get_or_create_platform_config(db)
 
@@ -730,6 +737,8 @@ async def accept_order(
                 issue_refund=True,
             )
             db.add(OrderEvent(order_id=order.id, status=OrderStatus.REJECTED, actor_role="system", note=exc.message))
+            extra_notifs: list[Notification] = []
+            extra_refund_ids: list[str] = [timeout_refund_id] if timeout_refund_id else []
             if not is_sub_order:
                 await record_kitchen_incident(
                     db,
@@ -737,6 +746,8 @@ async def accept_order(
                     order_id=order.id,
                     incident_type=KitchenIncidentType.ACCEPTANCE_TIMEOUT,
                     cfg=cfg,
+                    out_notifications=extra_notifs,
+                    out_refund_ids=extra_refund_ids,
                 )
             exp_notif = await create_notification(
                 db,
@@ -751,10 +762,11 @@ async def accept_order(
                 entity_id=str(order.id),
                 is_transactional=True,
             )
+            extra_notifs.append(exp_notif)
             await db.commit()
-            if timeout_refund_id:
-                await request.app.state.arq.enqueue_job("process_refund", timeout_refund_id)
-            await enqueue_push_deliveries(request.app.state.arq, [exp_notif])
+            for rid in extra_refund_ids:
+                await request.app.state.arq.enqueue_job("process_refund", rid)
+            await enqueue_push_deliveries(request.app.state.arq, extra_notifs)
         raise
 
     if already_paid:
@@ -975,7 +987,8 @@ async def start_preparing(
     db: AsyncSession = Depends(get_db),
 ):
     order = await _load_order(db, order_id, for_update=True)
-    await _assert_kitchen_owns_order(db, owner, order)
+    kitchen = await _assert_kitchen_owns_order(db, owner, order)
+    _assert_kitchen_active_and_compliant(kitchen, "start preparing orders")
 
     kitchen_start_preparing(order)
     db.add(
@@ -1049,7 +1062,8 @@ async def mark_ready_for_pickup(
     db: AsyncSession = Depends(get_db),
 ):
     order = await _load_order(db, order_id, for_update=True)
-    await _assert_kitchen_owns_order(db, owner, order)
+    kitchen = await _assert_kitchen_owns_order(db, owner, order)
+    _assert_kitchen_active_and_compliant(kitchen, "mark orders ready for pickup")
 
     kitchen_mark_ready(order)
     db.add(
@@ -1101,18 +1115,29 @@ async def kitchen_cancel_after_accept(
         if needs_refund:
             paid_payment = (
                 await db.execute(
-                    select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
+                    select(Payment).where(
+                        Payment.order_id == order.id,
+                        Payment.status == PaymentStatus.PAID,
+                        Payment.method == PaymentMethod.UPI,
+                    )
                 )
             ).scalars().first()
-            refund = Refund(
-                order_id=order.id,
-                payment_id=paid_payment.id if paid_payment else None,
-                amount=order.total_amount,
-                reason=f"Full refund — kitchen cancelled after acceptance: {body.reason}",
-            )
-            db.add(refund)
-            await db.flush()
-            refund_id = str(refund.id)
+            if paid_payment is not None:
+                pay_rem = await remaining_refundable_amount(db, paid_payment)
+                target_rem = await remaining_target_refundable_amount(
+                    db, max_amount=order.total_amount, order_id=order.id
+                )
+                amt = min(order.total_amount, pay_rem, target_rem)
+                if amt > Decimal("0.00"):
+                    refund = Refund(
+                        order_id=order.id,
+                        payment_id=paid_payment.id,
+                        amount=amt,
+                        reason=f"Full refund — kitchen cancelled after acceptance: {body.reason}",
+                    )
+                    db.add(refund)
+                    await db.flush()
+                    refund_id = str(refund.id)
         else:
             pending_payments = (
                 await db.execute(
@@ -1134,27 +1159,33 @@ async def kitchen_cancel_after_accept(
         )
     )
     cfg = await get_or_create_platform_config(db)
+    notifs: list[Notification] = []
+    refund_ids: list[str] = [refund_id] if refund_id else []
     await record_kitchen_incident(
         db,
         kitchen_id=order.kitchen_id,
         order_id=order.id,
         incident_type=KitchenIncidentType.POST_ACCEPTANCE_CANCEL,
         cfg=cfg,
+        out_notifications=notifs,
+        out_refund_ids=refund_ids,
     )
-    notif = await create_notification(
-        db,
-        user_id=order.customer_id,
-        category=NotificationCategory.ORDER,
-        title=f"Order {order.order_code} cancelled by kitchen",
-        body=f"{body.reason}." + (" Full refund initiated." if refund_initiated else ""),
-        entity_type="order",
-        entity_id=str(order.id),
-        is_transactional=True,
+    notifs.append(
+        await create_notification(
+            db,
+            user_id=order.customer_id,
+            category=NotificationCategory.ORDER,
+            title=f"Order {order.order_code} cancelled by kitchen",
+            body=f"{body.reason}." + (" Full refund initiated." if refund_initiated else ""),
+            entity_type="order",
+            entity_id=str(order.id),
+            is_transactional=True,
+        )
     )
     await db.commit()
 
-    if refund_id:
-        await request.app.state.arq.enqueue_job("process_refund", refund_id)
-    await enqueue_push_deliveries(request.app.state.arq, [notif])
+    for rid in refund_ids:
+        await request.app.state.arq.enqueue_job("process_refund", rid)
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
 
     return _serialize_order(await _load_order_full(db, order.id), owner.role)

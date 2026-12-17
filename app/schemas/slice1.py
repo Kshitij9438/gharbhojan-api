@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.domain.geo import WEEKDAY_NAMES, validate_operating_hours
+from app.domain.geo import WEEKDAY_NAMES, validate_meal_slots, validate_operating_hours
 from app.models import AccountStatus, DocumentType, FoodCategory, KitchenApplicationStatus, UserRole
 
 
@@ -42,6 +42,7 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"  # noqa: S105
     user: UserOut
 
+
 class AddressCreate(BaseModel):
     label: str = Field(min_length=1, max_length=50)
     line1: str = Field(min_length=4)
@@ -65,6 +66,8 @@ class AddressOut(ORMBase):
     latitude: Decimal | None
     longitude: Decimal | None
     is_default: bool
+
+
 class AddressUpdate(BaseModel):
     label: str | None = Field(default=None, min_length=1, max_length=50)
     line1: str | None = Field(default=None, min_length=4)
@@ -82,6 +85,7 @@ class AddressUpdate(BaseModel):
             if fname in self.model_fields_set and getattr(self, fname) is None:
                 raise ValueError(f"'{fname}' cannot be null")
         return self
+
 
 # --- Localities (Admin) ---
 class LocalityCreate(BaseModel):
@@ -118,7 +122,6 @@ class KitchenCreateRequest(BaseModel):
     longitude: Decimal
     fssai_number: str = Field(min_length=5, max_length=64)
     fssai_category: str = Field(min_length=3, max_length=64)
-    
 
 
 class DocumentUploadRequest(BaseModel):
@@ -134,6 +137,7 @@ class DocumentUploadRequest(BaseModel):
             raise ValueError("valid_until is required for fssai_licence documents")
         return self
 
+
 class ApplicationDecisionRequest(BaseModel):
     status: KitchenApplicationStatus
     reason: str = Field(min_length=3, max_length=500)
@@ -142,7 +146,7 @@ class ApplicationDecisionRequest(BaseModel):
 class KitchenOpsUpdate(BaseModel):
     is_open: bool | None = None
     operating_hours: str | None = None
-    meal_slots: list[str] | None = None
+    meal_slots: list[str] | None = Field(default=None, min_length=1)
     daily_capacity: int | None = Field(default=None, ge=1, le=500)
     operating_days: list[str] | None = Field(default=None, min_length=1)
 
@@ -163,6 +167,13 @@ class KitchenOpsUpdate(BaseModel):
             return list(dict.fromkeys(v))
         return v
 
+    @field_validator("meal_slots")
+    @classmethod
+    def check_meal_slots(cls, v: list[str] | None) -> list[str] | None:
+        if v is not None:
+            return validate_meal_slots(v)
+        return v
+
 
 class MenuItemCreate(BaseModel):
     name: str = Field(min_length=2, max_length=140)
@@ -175,7 +186,12 @@ class MenuItemCreate(BaseModel):
     prep_time_mins: int = Field(default=20, ge=5, le=180)
     portion_info: str = "Serves 1"
     allowed_order_types: list[str] = Field(default_factory=lambda: ["immediate", "scheduled", "preorder"])
-    meal_slots: list[str] = Field(default_factory=lambda: ["Lunch", "Dinner"])
+    meal_slots: list[str] = Field(default_factory=lambda: ["Lunch", "Dinner"], min_length=1)
+
+    @field_validator("meal_slots")
+    @classmethod
+    def check_meal_slots(cls, v: list[str]) -> list[str]:
+        return validate_meal_slots(v)
 
 
 class MenuItemOut(ORMBase):
@@ -213,7 +229,6 @@ class KitchenPublicOut(ORMBase):
     distance_km: Decimal | None = None
     estimated_delivery_fee: Decimal | None = None
     estimated_prep_mins: int | None = None
-    #has_visibility_penalty: bool = False
 
 
 class ApplicationOut(ORMBase):

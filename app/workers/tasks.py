@@ -28,10 +28,12 @@ from app.domain.geo import (
 )
 from app.domain.notifications import create_notification
 from app.domain.subscriptions import (
+    cancel_subscription_and_queue_refunds,
     materialize_fulfilment_order,
     maybe_complete_subscription,
     reconcile_failed_subscription_order,
     remaining_refundable_amount,
+    remaining_target_refundable_amount,
 )
 from app.models import (
     CustomerSubscription,
@@ -109,8 +111,8 @@ async def deliver_push_notification(ctx, notification_id: str) -> str:
 async def expire_unaccepted_order(ctx, order_id: str) -> str:
     """FR-037 & FR-097: Auto-reject after 2 minutes; reconcile subscription orders without penalizing kitchen."""
     now = datetime.now(UTC)
-    notif_id: str | None = None
-    sub_refund_id: str | None = None
+    notifs: list[Notification] = []
+    refund_ids: list[str] = []
     async with AsyncSessionLocal() as db:
         order = (
             await db.execute(
@@ -131,6 +133,9 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
             reason="Auto-refund: kitchen did not respond to subscription meal within 2 minutes",
             issue_refund=True,
         )
+        if sub_refund_id:
+            refund_ids.append(sub_refund_id)
+
         db.add(
             OrderEvent(
                 order_id=order.id,
@@ -147,29 +152,32 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
                 order_id=order.id,
                 incident_type=KitchenIncidentType.ACCEPTANCE_TIMEOUT,
                 cfg=cfg,
+                out_notifications=notifs,
+                out_refund_ids=refund_ids,
             )
-        notif = await create_notification(
-            db,
-            user_id=order.customer_id,
-            category=NotificationCategory.ORDER,
-            title=f"Order {order.order_code} expired",
-            body=(
-                "The kitchen did not respond within 2 minutes. "
-                + ("Full refund initiated." if sub_refund_id else "No payment was taken.")
-            ),
-            entity_type="order",
-            entity_id=str(order.id),
-            is_transactional=True,
+        notifs.append(
+            await create_notification(
+                db,
+                user_id=order.customer_id,
+                category=NotificationCategory.ORDER,
+                title=f"Order {order.order_code} expired",
+                body=(
+                    "The kitchen did not respond within 2 minutes. "
+                    + ("Full refund initiated." if sub_refund_id else "No payment was taken.")
+                ),
+                entity_type="order",
+                entity_id=str(order.id),
+                is_transactional=True,
+            )
         )
-        if notif.push_eligible:
-            notif_id = str(notif.id)
         await db.commit()
 
     if ctx.get("redis"):
-        if sub_refund_id:
-            await ctx["redis"].enqueue_job("process_refund", sub_refund_id)
-        if notif_id:
-            await ctx["redis"].enqueue_job("deliver_push_notification", notif_id)
+        for rid in refund_ids:
+            await ctx["redis"].enqueue_job("process_refund", rid)
+        for n in notifs:
+            if n.push_eligible:
+                await ctx["redis"].enqueue_job("deliver_push_notification", str(n.id))
     return "rejected"
 
 
@@ -635,8 +643,11 @@ async def resolve_missed_fulfilments(ctx) -> int:
                     )
                 ).scalars().first()
                 if paid_pay:
-                    refundable = await remaining_refundable_amount(db, paid_pay)
-                    amt = min(paid_pay.amount, refundable)
+                    pay_rem = await remaining_refundable_amount(db, paid_pay)
+                    target_rem = await remaining_target_refundable_amount(
+                        db, max_amount=paid_pay.amount, fulfilment_id=fulfilment.id
+                    )
+                    amt = min(paid_pay.amount, pay_rem, target_rem)
                     if amt > Decimal("0.00"):
                         refund = Refund(
                             fulfilment_id=fulfilment.id,
@@ -661,8 +672,11 @@ async def resolve_missed_fulfilments(ctx) -> int:
                 if paid_sub_pay and total_meals > 0:
                     ratio = Decimal("1") / Decimal(total_meals)
                     raw_amt = (sub.price_snapshot * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                    refundable = await remaining_refundable_amount(db, paid_sub_pay)
-                    amt = min(raw_amt, refundable)
+                    pay_rem = await remaining_refundable_amount(db, paid_sub_pay)
+                    target_rem = await remaining_target_refundable_amount(
+                        db, max_amount=raw_amt, fulfilment_id=fulfilment.id
+                    )
+                    amt = min(raw_amt, pay_rem, target_rem)
                     if amt > Decimal("0.00"):
                         refund = Refund(
                             fulfilment_id=fulfilment.id,
@@ -703,10 +717,77 @@ async def resolve_missed_fulfilments(ctx) -> int:
     return resolved
 
 
+async def expire_paused_subscriptions(ctx, *, now_utc: datetime | None = None) -> int:
+    """Bug 4: Auto-cancel subscriptions paused beyond max_subscription_pause_days, releasing capacity & refunding."""
+    now = now_utc or datetime.now(UTC)
+    expired_count = 0
+    refund_ids: list[str] = []
+    notifs: list[Notification] = []
+
+    async with AsyncSessionLocal() as db:
+        cfg = await get_or_create_platform_config(db)
+        cutoff = now - timedelta(days=cfg.max_subscription_pause_days)
+        stale_ids = (
+            await db.execute(
+                select(CustomerSubscription.id).where(
+                    CustomerSubscription.status == SubscriptionStatus.PAUSED,
+                    CustomerSubscription.paused_at.is_not(None),
+                    CustomerSubscription.paused_at <= cutoff,
+                )
+            )
+        ).scalars().all()
+
+        for sid in stale_ids:
+            sub = (
+                await db.execute(
+                    select(CustomerSubscription)
+                    .where(CustomerSubscription.id == sid)
+                    .options(selectinload(CustomerSubscription.fulfilments))
+                    .with_for_update(skip_locked=True)
+                )
+            ).scalar_one_or_none()
+            if (
+                not sub
+                or sub.status != SubscriptionStatus.PAUSED
+                or sub.paused_at is None
+                or sub.paused_at > cutoff
+            ):
+                continue
+
+            sub_refund_ids, sub_notifs = await cancel_subscription_and_queue_refunds(
+                db,
+                sub=sub,
+                reason_prefix=f"Auto-cancelled: pause exceeded {cfg.max_subscription_pause_days} days",
+                customer_notif_title=f"Subscription expired while paused: {sub.plan_title_snapshot}",
+                customer_notif_body=(
+                    f"Your subscription stayed paused past the {cfg.max_subscription_pause_days}-day limit "
+                    "and was cancelled."
+                ),
+                kitchen_notif_title="Paused subscription auto-cancelled",
+                kitchen_notif_body=(
+                    f"Subscription '{sub.plan_title_snapshot}' exceeded the "
+                    f"{cfg.max_subscription_pause_days}-day pause limit and released capacity."
+                ),
+            )
+            refund_ids.extend(sub_refund_ids)
+            notifs.extend(sub_notifs)
+            expired_count += 1
+
+        await db.commit()
+
+    if ctx.get("redis"):
+        for rid in refund_ids:
+            await ctx["redis"].enqueue_job("process_refund", rid)
+        for n in notifs:
+            if n.push_eligible:
+                await ctx["redis"].enqueue_job("deliver_push_notification", str(n.id))
+    return expired_count
+
+
 async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict[str, int]:
     """
     NFR-004 & Postgres-as-outbox: Periodic safety net for overdue timers, waiting dispatch,
-    slot-windowed auto-dispatch, missed meals, and orphaned INITIATED refunds / QUEUED pushes.
+    slot-windowed auto-dispatch, missed meals, stale paused subscriptions, and orphaned outbox items.
     """
     now = datetime.now(UTC)
     outbox_cutoff = now - timedelta(seconds=outbox_min_age_seconds)
@@ -807,6 +888,7 @@ async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict
         "waiting_orders_dispatched": 0,
         "auto_dispatched_fulfilments": 0,
         "missed_fulfilments": 0,
+        "expired_paused_subscriptions": 0,
         "stuck_refunds_processed": 0,
         "stuck_pushes_processed": 0,
     }
@@ -845,6 +927,7 @@ async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict
 
     counts["auto_dispatched_fulfilments"] = await auto_dispatch_due_fulfilments(ctx)
     counts["missed_fulfilments"] = await resolve_missed_fulfilments(ctx)
+    counts["expired_paused_subscriptions"] = await expire_paused_subscriptions(ctx)
 
     for rid in stuck_refund_ids:
         if await process_refund(ctx, rid) == "completed":
@@ -868,6 +951,7 @@ class WorkerSettings:
         deliver_push_notification,
         auto_dispatch_due_fulfilments,
         resolve_missed_fulfilments,
+        expire_paused_subscriptions,
         sweep_overdue_timers,
     ]
     cron_jobs = [

@@ -1,6 +1,7 @@
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
@@ -12,7 +13,12 @@ from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import hash_password, require_roles
 from app.domain.config import get_or_create_platform_config
-from app.domain.dispatch import DeferredJob, dispatch_next_delivery_offer, enqueue_deferred_jobs
+from app.domain.dispatch import (
+    DeferredJob,
+    cancel_inflight_orders_on_kitchen_suspension,
+    dispatch_next_delivery_offer,
+    enqueue_deferred_jobs,
+)
 from app.domain.geo import is_fssai_valid, ist_today
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.models import (
@@ -381,7 +387,7 @@ async def update_user_status(
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-083: Cascade suspension to kitchen or active delivery offers/assignments while preserving history."""
+    """FR-083: Cascade suspension to kitchen (auto-cancelling pre-pickup orders) or active delivery runs."""
     if user_id == admin.id and body.status != AccountStatus.ACTIVE:
         raise HTTPException(status_code=400, detail="Admin cannot suspend or deactivate their own account")
 
@@ -391,9 +397,10 @@ async def update_user_status(
 
     old_status = target.status
     target.status = body.status
-    audit_details: dict[str, str] = {"old_status": old_status.value, "new_status": body.status.value}
+    audit_details: dict[str, Any] = {"old_status": old_status.value, "new_status": body.status.value}
     notifs: list[Notification] = []
     deferred_jobs: list[DeferredJob] = []
+    refund_ids: list[str] = []
     now = datetime.now(UTC)
 
     if target.role == UserRole.DELIVERY and body.status != AccountStatus.ACTIVE:
@@ -504,7 +511,17 @@ async def update_user_status(
         if kitchen:
             kitchen.is_active = False
             kitchen.is_open = False
+            cancelled_ids, transit_ids = await cancel_inflight_orders_on_kitchen_suspension(
+                db,
+                kitchen_id=kitchen.id,
+                reason=f"Owner account {body.status.value}: {body.reason}",
+                actor=admin,
+                out_notifications=notifs,
+                out_refund_ids=refund_ids,
+            )
             audit_details["cascaded_kitchen_id"] = str(kitchen.id)
+            audit_details["cancelled_order_ids"] = cancelled_ids
+            audit_details["active_delivery_order_ids"] = transit_ids
 
     record_audit(
         db,
@@ -516,6 +533,8 @@ async def update_user_status(
         details=audit_details,
     )
     await db.commit()
+    for rid in refund_ids:
+        await request.app.state.arq.enqueue_job("process_refund", rid)
     await enqueue_deferred_jobs(request.app.state.arq, deferred_jobs)
     await enqueue_push_deliveries(request.app.state.arq, notifs)
     await db.refresh(target)
@@ -647,7 +666,7 @@ async def decide_kitchen_application(
                 status_code=422,
                 detail="Cannot approve kitchen without a valid, non-expired FSSAI licence date",
             )
-        # Bug 1 (NFR-018): Always overwrite from verified FSSAI document; never trust owner-entered dates
+        # NFR-018: Always overwrite from verified FSSAI document; never trust owner-entered dates
         kitchen.fssai_valid_until = max(d.valid_until for d in fssai_docs if d.valid_until is not None)
         if not is_fssai_valid(kitchen.fssai_valid_until):
             raise HTTPException(
@@ -783,6 +802,7 @@ async def update_kitchen_fssai_compliance(
 async def suspend_or_reinstate_kitchen(
     kitchen_id: uuid.UUID,
     is_active: bool,
+    request: Request,
     reason: str = Query(..., min_length=3, max_length=500),
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
@@ -792,6 +812,11 @@ async def suspend_or_reinstate_kitchen(
     ).scalar_one_or_none()
     if not kitchen:
         raise HTTPException(status_code=404, detail="Kitchen not found")
+
+    cancelled_ids: list[str] = []
+    transit_ids: list[str] = []
+    notifs: list[Notification] = []
+    refund_ids: list[str] = []
 
     if is_active:
         if kitchen.application_status != KitchenApplicationStatus.APPROVED:
@@ -815,6 +840,14 @@ async def suspend_or_reinstate_kitchen(
     kitchen.is_active = is_active
     if not is_active:
         kitchen.is_open = False
+        cancelled_ids, transit_ids = await cancel_inflight_orders_on_kitchen_suspension(
+            db,
+            kitchen_id=kitchen.id,
+            reason=reason,
+            actor=admin,
+            out_notifications=notifs,
+            out_refund_ids=refund_ids,
+        )
 
     record_audit(
         db,
@@ -823,9 +856,26 @@ async def suspend_or_reinstate_kitchen(
         target_type="kitchen",
         target_id=str(kitchen.id),
         reason=reason,
+        details=(
+            {
+                "cancelled_order_ids": cancelled_ids,
+                "active_delivery_order_ids": transit_ids,
+            }
+            if not is_active
+            else {}
+        ),
     )
     await db.commit()
-    return {"kitchen_id": str(kitchen.id), "is_active": kitchen.is_active}
+    for rid in refund_ids:
+        await request.app.state.arq.enqueue_job("process_refund", rid)
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
+
+    return {
+        "kitchen_id": str(kitchen.id),
+        "is_active": kitchen.is_active,
+        "cancelled_order_ids": cancelled_ids,
+        "active_delivery_order_ids": transit_ids,
+    }
 
 
 @router.get("/kitchen-applications", response_model=list[AdminKitchenApplicationItemOut])

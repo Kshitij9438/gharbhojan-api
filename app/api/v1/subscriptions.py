@@ -15,9 +15,11 @@ from app.domain.geo import WEEKDAY_NAMES, haversine_km, is_fssai_valid, ist_toda
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.domain.order_machine import DomainRuleError
 from app.domain.subscriptions import (
+    cancel_subscription_and_queue_refunds,
     materialize_fulfilment_order,
     maybe_complete_subscription,
     remaining_refundable_amount,
+    remaining_target_refundable_amount,
 )
 from app.models import (
     CustomerAddress,
@@ -26,7 +28,6 @@ from app.models import (
     Kitchen,
     KitchenApplicationStatus,
     Locality,
-    Notification,
     NotificationCategory,
     Order,
     OrderStatus,
@@ -82,6 +83,7 @@ def _serialize_sub(
         start_date=sub.start_date,
         status=sub.status,
         payment_deadline_at=sub.payment_deadline_at,
+        paused_at=sub.paused_at,
         remaining_meals=remaining,
         served_meals=served,
         skipped_meals=skipped,
@@ -194,6 +196,7 @@ async def list_kitchen_fulfilments(
     kitchen_eligible = (
         kitchen.application_status == KitchenApplicationStatus.APPROVED
         and kitchen.is_active
+        and kitchen.is_open
         and is_fssai_valid(kitchen.fssai_valid_until)
     )
     rows = (await db.execute(stmt)).all()
@@ -608,7 +611,10 @@ async def dispatch_fulfilment_order(
     owner: User = Depends(require_roles(UserRole.KITCHEN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Materialize today's paid subscription meal into a real Order after checking kitchen & FSSAI eligibility."""
+    """
+    Materialize today's paid subscription meal into a real Order after verifying kitchen approval,
+    active/open state, and FSSAI validity. (Slot-window timing governs automatic cron dispatch.)
+    """
     kitchen = (await db.execute(select(Kitchen).where(Kitchen.owner_id == owner.id))).scalar_one_or_none()
     if not kitchen:
         raise HTTPException(status_code=404, detail="Kitchen not found")
@@ -617,6 +623,11 @@ async def dispatch_fulfilment_order(
         raise HTTPException(status_code=403, detail="Kitchen must be approved and active to dispatch meals")
     if not is_fssai_valid(kitchen.fssai_valid_until):
         raise HTTPException(status_code=403, detail="Kitchen FSSAI licence is missing or expired")
+    if not kitchen.is_open:
+        raise HTTPException(
+            status_code=409,
+            detail="Kitchen is currently closed and cannot dispatch subscription meals",
+        )
 
     sub_id = (
         await db.execute(
@@ -734,7 +745,7 @@ async def pause_or_resume_subscription(
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
-    """OQ-003: Pausing freezes upcoming meals; resuming extends elapsed paused meals onto future eligible days."""
+    """OQ-003 & Bug 4: Pausing records paused_at; resuming enforces max pause duration & extends elapsed meals."""
     sub = (
         await db.execute(
             select(CustomerSubscription)
@@ -751,16 +762,47 @@ async def pause_or_resume_subscription(
             detail=f"Cannot pause/resume subscription in state '{sub.status.value}'",
         )
 
+    now = datetime.now(UTC)
     today_ist = ist_today()
     kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == sub.kitchen_id))).scalar_one()
 
     if sub.status == SubscriptionStatus.ACTIVE:
         sub.status = SubscriptionStatus.PAUSED
+        sub.paused_at = now
         action_word = "paused"
         for f in sub.fulfilments:
             if f.status == FulfilmentStatus.SCHEDULED and f.scheduled_date >= today_ist and f.order_id is None:
                 f.status = FulfilmentStatus.PAUSED
     else:
+        cfg = await get_or_create_platform_config(db)
+        if sub.paused_at is not None and now > sub.paused_at + timedelta(days=cfg.max_subscription_pause_days):
+            refund_ids, exp_notifs = await cancel_subscription_and_queue_refunds(
+                db,
+                sub=sub,
+                reason_prefix=f"Auto-cancelled: pause exceeded {cfg.max_subscription_pause_days} days",
+                customer_notif_title=f"Subscription expired while paused: {sub.plan_title_snapshot}",
+                customer_notif_body=(
+                    f"Your subscription stayed paused past the {cfg.max_subscription_pause_days}-day limit "
+                    "and was cancelled."
+                ),
+                kitchen_notif_title="Paused subscription auto-cancelled",
+                kitchen_notif_body=(
+                    f"Subscription '{sub.plan_title_snapshot}' exceeded the "
+                    f"{cfg.max_subscription_pause_days}-day pause limit and released capacity."
+                ),
+            )
+            await db.commit()
+            for rid in refund_ids:
+                await request.app.state.arq.enqueue_job("process_refund", rid)
+            await enqueue_push_deliveries(request.app.state.arq, exp_notifs)
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Subscription remained paused past the {cfg.max_subscription_pause_days}-day limit "
+                    "and has been cancelled with refund"
+                ),
+            )
+
         if not kitchen.is_active or not is_fssai_valid(kitchen.fssai_valid_until):
             raise HTTPException(
                 status_code=409,
@@ -770,6 +812,7 @@ async def pause_or_resume_subscription(
         eligible_set = set(plan.eligible_days or WEEKDAY_NAMES)
 
         sub.status = SubscriptionStatus.ACTIVE
+        sub.paused_at = None
         action_word = "resumed"
 
         past_paused = [f for f in sub.fulfilments if f.status == FulfilmentStatus.PAUSED and f.scheduled_date < today_ist]
@@ -889,8 +932,11 @@ async def skip_next_meal(
                 )
             ).scalars().first()
             if paid_payment:
-                refundable = await remaining_refundable_amount(db, paid_payment)
-                amt = min(sub.per_meal_price_snapshot, refundable)
+                pay_rem = await remaining_refundable_amount(db, paid_payment)
+                target_rem = await remaining_target_refundable_amount(
+                    db, max_amount=sub.per_meal_price_snapshot, fulfilment_id=next_meal.id
+                )
+                amt = min(sub.per_meal_price_snapshot, pay_rem, target_rem)
                 if amt > Decimal("0.00"):
                     refund = Refund(
                         fulfilment_id=next_meal.id,
@@ -914,8 +960,11 @@ async def skip_next_meal(
         if paid_sub_pay and total_meals > 0:
             ratio = Decimal("1") / Decimal(total_meals)
             raw_amt = (sub.price_snapshot * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            refundable = await remaining_refundable_amount(db, paid_sub_pay)
-            amt = min(raw_amt, refundable)
+            pay_rem = await remaining_refundable_amount(db, paid_sub_pay)
+            target_rem = await remaining_target_refundable_amount(
+                db, max_amount=raw_amt, fulfilment_id=next_meal.id
+            )
+            amt = min(raw_amt, pay_rem, target_rem)
             if amt > Decimal("0.00"):
                 refund = Refund(
                     fulfilment_id=next_meal.id,
@@ -979,105 +1028,15 @@ async def cancel_subscription(
     if sub.status in (SubscriptionStatus.CANCELLED, SubscriptionStatus.EXPIRED, SubscriptionStatus.COMPLETED):
         raise HTTPException(status_code=409, detail=f"Subscription is already '{sub.status.value}'")
 
-    total_meals = len(sub.fulfilments)
-    cancellable_fulfilments = [
-        f for f in sub.fulfilments
-        if f.status in (FulfilmentStatus.SCHEDULED, FulfilmentStatus.PAUSED) and f.order_id is None
-    ]
-    refundable_count = len(cancellable_fulfilments)
-
-    sub.status = SubscriptionStatus.CANCELLED
-    for f in cancellable_fulfilments:
-        f.status = FulfilmentStatus.CANCELLED
-        f.payment_deadline_at = None
-
-    pending_payments = (
-        await db.execute(
-            select(Payment).where(
-                Payment.subscription_id == sub.id,
-                Payment.status == PaymentStatus.PENDING,
-            )
-        )
-    ).scalars().all()
-    for p in pending_payments:
-        p.status = PaymentStatus.EXPIRED
-
-    refund_ids: list[str] = []
-
-    if sub.payment_option == SubscriptionPaymentOption.FULL_PLAN:
-        paid_payment = (
-            await db.execute(
-                select(Payment).where(
-                    Payment.subscription_id == sub.id,
-                    Payment.status == PaymentStatus.PAID,
-                )
-            )
-        ).scalars().first()
-
-        if paid_payment and total_meals > 0 and refundable_count > 0:
-            ratio = Decimal(refundable_count) / Decimal(total_meals)
-            raw_refund = (sub.price_snapshot * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            refundable = await remaining_refundable_amount(db, paid_payment)
-            refund_amount = min(raw_refund, refundable)
-
-            if refund_amount > Decimal("0.00"):
-                refund = Refund(
-                    subscription_id=sub.id,
-                    payment_id=paid_payment.id,
-                    amount=refund_amount,
-                    reason=(
-                        f"Pro-rata subscription cancellation refund "
-                        f"({refundable_count}/{total_meals} unserved meals)"
-                    ),
-                )
-                db.add(refund)
-                await db.flush()
-                refund_ids.append(str(refund.id))
-    else:
-        for f in cancellable_fulfilments:
-            f_payments = (
-                await db.execute(select(Payment).where(Payment.fulfilment_id == f.id))
-            ).scalars().all()
-            for p in f_payments:
-                if p.status == PaymentStatus.PENDING:
-                    p.status = PaymentStatus.EXPIRED
-                elif p.status == PaymentStatus.PAID and p.method == PaymentMethod.UPI:
-                    refundable = await remaining_refundable_amount(db, p)
-                    amt = min(p.amount, refundable)
-                    if amt > Decimal("0.00"):
-                        refund = Refund(
-                            fulfilment_id=f.id,
-                            payment_id=p.id,
-                            amount=amt,
-                            reason=f"Cancelled prepaid subscription meal ({f.scheduled_date.isoformat()} {f.meal_slot})",
-                        )
-                        db.add(refund)
-                        await db.flush()
-                        refund_ids.append(str(refund.id))
-
-    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == sub.kitchen_id))).scalar_one()
-    notifs: list[Notification] = [
-        await create_notification(
-            db,
-            user_id=sub.customer_id,
-            category=NotificationCategory.SUBSCRIPTION,
-            title=f"Subscription cancelled: {sub.plan_title_snapshot}",
-            body="Your subscription has been cancelled." + (" Refund initiated." if refund_ids else ""),
-            entity_type="subscription",
-            entity_id=str(sub.id),
-            is_transactional=True,
-        ),
-        await create_notification(
-            db,
-            user_id=kitchen.owner_id,
-            category=NotificationCategory.SUBSCRIPTION,
-            title="Subscription cancelled by customer",
-            body=f"Customer cancelled '{sub.plan_title_snapshot}'.",
-            entity_type="subscription",
-            entity_id=str(sub.id),
-            is_transactional=True,
-        ),
-    ]
+    refund_ids, notifs = await cancel_subscription_and_queue_refunds(
+        db,
+        sub=sub,
+        reason_prefix="Pro-rata subscription cancellation refund",
+        customer_notif_title=f"Subscription cancelled: {sub.plan_title_snapshot}",
+        customer_notif_body="Your subscription has been cancelled.",
+        kitchen_notif_title="Subscription cancelled by customer",
+        kitchen_notif_body=f"Customer cancelled '{sub.plan_title_snapshot}'.",
+    )
     await db.commit()
     for rid in refund_ids:
         await request.app.state.arq.enqueue_job("process_refund", rid)

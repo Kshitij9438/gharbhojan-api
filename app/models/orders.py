@@ -101,6 +101,9 @@ class PlatformConfig(UUIDTimestampMixin, Base):
     subscription_dispatch_lead_minutes: Mapped[int] = mapped_column(
         Integer, default=60, server_default="60", nullable=False
     )
+    max_subscription_pause_days: Mapped[int] = mapped_column(
+        Integer, default=30, server_default="30", nullable=False
+    )
 
 
 class Order(UUIDTimestampMixin, Base):

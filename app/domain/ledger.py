@@ -24,8 +24,13 @@ async def _find_by_key(db: AsyncSession, key: str) -> KitchenLedgerEntry | None:
     ).scalar_one_or_none()
 
 
-async def credit_order_delivery(db: AsyncSession, *, order: Order) -> KitchenLedgerEntry:
-    """FR-085: Idempotently post kitchen earning when a regular order is delivered."""
+async def credit_order_delivery(
+    db: AsyncSession,
+    *,
+    order: Order,
+    reason_prefix: str = "Completed order",
+) -> KitchenLedgerEntry:
+    """FR-085: Idempotently post kitchen earning when a regular order is delivered or closed without refund."""
     key = f"order_delivery:{order.id}"
     existing = await _find_by_key(db, key)
     if existing is not None:
@@ -39,7 +44,7 @@ async def credit_order_delivery(db: AsyncSession, *, order: Order) -> KitchenLed
         kitchen_id=order.kitchen_id,
         order_id=order.id,
         entry_type=LedgerEntryType.ORDER_PAYOUT,
-        description=f"Completed order {order.order_code}",
+        description=f"{reason_prefix} {order.order_code}",
         gross_amount=order.subtotal,
         commission_amount=commission,
         adjustment_amount=Decimal("0.00"),
@@ -60,8 +65,8 @@ async def credit_subscription_meal_earned(
     reason_prefix: str = "Subscription delivery",
 ) -> KitchenLedgerEntry | None:
     """
-    Bug 2 & FR-085: Credit kitchen ONLY when a subscription meal is earned (delivered or
-    closed without customer refund). Caps cumulative FULL_PLAN credits at sub.price_snapshot.
+    FR-085: Credit kitchen ONLY when a subscription meal is earned (delivered or closed
+    without customer refund). Caps cumulative FULL_PLAN credits at sub.price_snapshot.
     """
     key = f"fulfilment_earned:{fulfilment.id}"
     existing = await _find_by_key(db, key)
@@ -127,6 +132,7 @@ async def post_dispute_refund_reversal(
     order: Order,
     refund: Refund,
     subscription_id: uuid.UUID | None = None,
+    basis_amount: Decimal | None = None,
 ) -> KitchenLedgerEntry | None:
     """Optionally debit kitchen ledger for an already-credited order/meal refunded in a support dispute."""
     key = f"refund_reversal:{refund.id}"
@@ -162,10 +168,11 @@ async def post_dispute_refund_reversal(
         (total_earned_net + Decimal(str(prior_debits))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
         Decimal("0.00"),
     )
-    if remaining_net <= Decimal("0.00") or order.total_amount <= Decimal("0.00"):
+    denom = basis_amount if (basis_amount is not None and basis_amount > Decimal("0.00")) else order.total_amount
+    if remaining_net <= Decimal("0.00") or denom <= Decimal("0.00"):
         return None
 
-    ratio = min(Decimal("1"), refund.amount / order.total_amount)
+    ratio = min(Decimal("1"), refund.amount / denom)
     rev_net = -min(
         (total_earned_net * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
         remaining_net,

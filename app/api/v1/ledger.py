@@ -51,10 +51,21 @@ async def _build_summary(db: AsyncSession, kitchen_id: uuid.UUID) -> KitchenEarn
         Decimal("0.00"),
     )
     completed_order_count = sum(
-        1 for e in entries if e.entry_type in (LedgerEntryType.ORDER_PAYOUT, LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION)
+        1
+        for e in entries
+        if e.entry_type in (LedgerEntryType.ORDER_PAYOUT, LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION)
+        and e.net_amount > Decimal("0.00")
     )
+    # Isolate dispute refund reversals from manual admin debit adjustments
     refund_reversals = sum(
-        (abs(e.net_amount) for e in entries if e.entry_type == LedgerEntryType.ADJUSTMENT and e.net_amount < 0),
+        (
+            abs(e.net_amount)
+            for e in entries
+            if e.entry_type == LedgerEntryType.ADJUSTMENT
+            and e.net_amount < Decimal("0.00")
+            and e.idempotency_key is not None
+            and e.idempotency_key.startswith("refund_reversal:")
+        ),
         Decimal("0.00"),
     )
     pending_balance = sum((e.net_amount for e in entries if e.payout_status == PayoutStatus.PENDING), Decimal("0.00"))

@@ -8,18 +8,18 @@ Built with **FastAPI**, **PostgreSQL 16 (SQLAlchemy 2.x async + Alembic)**, and 
 
 ## Core Capabilities
 
-- **Role-Based Access Control (RBAC):** Distinct JWT-authenticated surfaces for `customer`, `kitchen`, `delivery`, `support`, and `admin` roles with Argon2 password hashing.
-- **Kitchen Onboarding & FSSAI Compliance:** Draft → submit → document verification → approval workflow with 4 mandatory verification documents, audited document access, FSSAI expiry enforcement across discovery/checkout/dispatch, and an admin compliance review queue.
-- **Location-First Discovery & Checkout:** Haversine radius serviceability, distance-based delivery fees, IST `service_date` daily capacity limits, operating day/hour and meal-slot enforcement, single-kitchen carts, immutable order/item snapshots, and pre-checkout quotes.
+- **Role-Based Access Control (RBAC):** Distinct JWT-authenticated surfaces for `customer`, `kitchen`, `delivery`, `support`, and `admin` roles with Argon2 password hashing and active-account checks on login and every request.
+- **Kitchen Onboarding & FSSAI Compliance:** Draft → submit → document verification → approval workflow with 4 mandatory verification documents, audited document access, FSSAI expiry enforcement across discovery/checkout/kitchen transitions/dispatch, an admin compliance review queue, and automatic cancellation/refund of pre-pickup orders on kitchen suspension.
+- **Location-First Discovery & Checkout:** Haversine radius serviceability, distance-based delivery fees, IST `service_date` daily capacity limits, operating day/hour and taxonomy/clock-validated meal-slot enforcement, single-kitchen carts, immutable order/item snapshots, and pre-checkout quotes.
 - **Authoritative Order & Payment Lifecycle:**
   - Server-enforced 2-minute kitchen acceptance window and 5-minute payment window.
   - Hard payment-before-preparation gate (UPI webhook verification or eligible COD selection).
   - Configurable COD safeguards (max order value, prepaid first order, suspension after failed COD deliveries).
-  - HMAC-SHA256 verified, idempotent UPI webhook handler with automatic refunds for late or conflicting payments.
-- **Daily & Monthly Meal Subscriptions:** Supports `full_plan` (upfront) and `per_meal` billing, eligible weekday scheduling, pause/resume date extension, meal skipping, pro-rata cancellation refunds, configurable auto-confirm vs. manual acceptance, and slot-windowed auto-dispatch.
-- **Managed Delivery Dispatch & Reliability:** Nearest online idle partner selection, offer expiration & retry loop, admin escalation and manual assignment, partial unique DB indexes preventing double-assignment and preserving reassignment history, undeliverable fault attribution, and rolling-window kitchen reliability penalties.
-- **Earned-on-Delivery Kitchen Ledger:** Idempotent ledger entries separating one-time order payouts, customer meal subscriptions, manual adjustments, and kitchen platform fees—crediting kitchens only upon earned fulfilment so cancellations never create negative clawbacks.
-- **Notifications & Outbox Recovery:** Persistent in-app notification inbox, push device token registry, transactional bypass of optional opt-outs, and a periodic `arq` cron safety net recovering overdue timers, stuck refunds, and queued pushes.
+  - HMAC-SHA256 verified, idempotent UPI webhook handler with automatic refunds for late or conflicting payments, plus payment-level and per-target refund caps across every refund path.
+- **Daily & Monthly Meal Subscriptions:** Supports `full_plan` (upfront) and `per_meal` billing, eligible weekday scheduling, bounded pause (`max_subscription_pause_days`) with expiry auto-cancel/refund and forward date extension on resume, immediate meal-skip refunds, pro-rata cancellation refunds, configurable auto-confirm vs. manual acceptance, `is_open`-gated manual dispatch, and slot-windowed auto-dispatch.
+- **Managed Delivery Dispatch & Reliability:** Nearest online idle partner selection with post-commit timer enqueueing, offer expiration & retry loop, admin escalation and manual assignment, partial unique DB indexes preventing double-assignment and preserving reassignment history, undeliverable fault attribution, and rolling-window kitchen reliability penalties.
+- **Earned-on-Delivery Kitchen Ledger:** Idempotent ledger entries separating one-time order payouts, customer meal subscriptions, manual adjustments, isolated dispute refund reversals, and kitchen platform fees—crediting kitchens only upon earned fulfilment (or explicit no-refund closure) so cancellations never create negative clawbacks.
+- **Notifications & Outbox Recovery:** Persistent in-app notification inbox, push device token registry, transactional bypass of optional opt-outs, and a periodic `arq` cron safety net recovering overdue timers, stale paused plans, stuck refunds, and queued pushes.
 
 ---
 
@@ -27,7 +27,8 @@ Built with **FastAPI**, **PostgreSQL 16 (SQLAlchemy 2.x async + Alembic)**, and 
 
 ```text
 gharbhojan-api/
-├── alembic/                  # Async Alembic config and 14 sequential migrations
+├── .github/workflows/ci.yml  # GitHub Actions CI (ruff, mypy, bandit, pip-audit, Alembic, pytest)
+├── alembic/                  # Async Alembic config and 15 sequential migrations
 │   └── versions/
 ├── app/
 │   ├── api/v1/               # Role-scoped REST routers
@@ -49,11 +50,13 @@ gharbhojan-api/
 │   ├── schemas/              # Pydantic v2 request/response contracts
 │   ├── workers/tasks.py      # arq background jobs & 1-minute outbox/timer sweep cron
 │   └── main.py               # FastAPI app, lifespan (Redis/arq), CORS, /health
+├── docs/                     # Governance specs (MCP audit, quality gates, 5 agent roles)
+├── references/               # Verified API contracts, state machines, financial rules & SRS
 ├── scripts/
 │   └── seed_dev.py           # Idempotent development seed data (Bengaluru / Indiranagar)
-├── tests/                    # End-to-end async integration tests against real PostgreSQL
+├── tests/                    # End-to-end async integration tests against real PostgreSQL (35 tests)
 ├── compose.yaml              # PostgreSQL 16 + Redis 7 services
-└── pyproject.toml            # Python 3.12+ dependencies managed via uv
+└── pyproject.toml            # Python 3.12+ dependencies & tool configs managed via uv
 ```
 
 ---
@@ -94,7 +97,7 @@ waiting_acceptance ──(customer cancel)────────────�
                                         (support fault attribution)
 ```
 
-> Kitchen post-acceptance cancellations (from `payment_pending`, `payment_confirmed`, or `preparing`) transition the order to `cancelled`, record a reliability incident, and automatically queue a full refund if UPI was paid.
+> Kitchen post-acceptance cancellations (from `payment_pending`, `payment_confirmed`, or `preparing`) transition the order to `cancelled`, record a reliability incident, and automatically queue a capped full refund if UPI was paid. Suspending a kitchen auto-cancels and refunds any pre-pickup orders while keeping packed/in-transit orders intact for ops review.
 
 ---
 
@@ -196,11 +199,11 @@ All application endpoints are mounted under `/api/v1`.
 | **Orders** | `/api/v1/orders` | Checkout quote, order creation, role-scoped listing/detail (with address redaction), pre-accept cancel, UPI/COD selection, kitchen accept/reject/prepare/delay/ready/cancel, refund listing |
 | **Webhooks** | `/api/v1/webhooks` | `POST /upi` — HMAC-SHA256 verified callbacks for orders, full-plan subscriptions, and per-meal fulfilments |
 | **Delivery** | `/api/v1/delivery` | Partner profile, online/location toggle (triggers waiting dispatch), pending offers, accept/reject, active delivery view, pickup/complete/undeliverable |
-| **Subscriptions** | `/api/v1/subscriptions` | Plan publishing & listing, subscribe (`full_plan`/`per_meal`), payment retry, per-meal payment, kitchen fulfilment queue & manual dispatch, pause/resume, skip-next, cancel, refunds |
+| **Subscriptions** | `/api/v1/subscriptions` | Plan publishing & listing, subscribe (`full_plan`/`per_meal`), payment retry, per-meal payment, kitchen fulfilment queue & manual dispatch, pause/resume (with pause-expiry cap), skip-next, cancel, refunds |
 | **Ledger** | `/api/v1/ledger` | Kitchen earnings summary, admin platform fee charge, manual adjustments, payout settlement |
 | **Reviews & Support** | `/api/v1/reviews`, `/api/v1/support` | Delivered-order reviews, support tickets, public/internal ticket notes, resolution, audited case search |
-| **Operations** | `/api/v1/operations` | Undeliverable fault attribution, post-delivery dispute refunds, manual partner assignment, force-cancel, kitchen incident log |
-| **Admin** | `/api/v1/admin` | Filtered dashboard, runtime `PlatformConfig`, locality CRUD, staff/rider provisioning, cascading user status moderation, application queue, audited document viewer, FSSAI compliance queue, audit logs |
+| **Operations** | `/api/v1/operations` | Undeliverable fault attribution, post-delivery/post-attribution dispute refunds, manual partner assignment, force-cancel, kitchen incident log |
+| **Admin** | `/api/v1/admin` | Filtered dashboard, runtime `PlatformConfig`, locality CRUD, staff/rider provisioning, cascading user/kitchen status moderation, application queue, audited document viewer, FSSAI compliance queue, audit logs |
 | **Notifications** | `/api/v1/notifications` | Push device token registration/deactivation, inbox listing, mark read / read-all |
 
 ---
@@ -219,25 +222,30 @@ Defined in `app/workers/tasks.py` (`WorkerSettings`):
 | `process_refund` | Enqueued on refund creation | Executes refund payout via provider adapter, marks completed, and notifies customer |
 | `deliver_push_notification` | Enqueued post-commit | Dispatches push notification to active `UserDeviceToken` records and tracks delivery status |
 | `auto_dispatch_due_fulfilments` | Cron sweep | Materializes today's paid subscription meals into orders within the configured slot lead window |
-| `resolve_missed_fulfilments` | Cron sweep | Marks past-dated undispatched meals as `missed` and queues prepaid refunds |
-| `sweep_overdue_timers` | Cron (`second=0` every minute) | Safety net recovering overdue timers, waiting delivery dispatch, due/missed subscriptions, and stuck `INITIATED` refunds or `QUEUED` pushes |
+| `resolve_missed_fulfilments` | Cron sweep | Marks past-dated undispatched meals as `missed` and queues capped prepaid refunds |
+| `expire_paused_subscriptions` | Cron sweep | Auto-cancels subscriptions paused beyond `max_subscription_pause_days`, releasing capacity and queuing pro-rata refunds |
+| `sweep_overdue_timers` | Cron (`second=0` every minute) | Safety net recovering overdue timers, waiting delivery dispatch, due/missed/stale-paused subscriptions, and stuck `INITIATED` refunds or `QUEUED` pushes |
 
 ---
 
-## Running Tests
+## Running Tests & Quality Gates
 
 The test suite runs against a dedicated PostgreSQL test database (`<DATABASE_NAME>_test`), automatically created and migrated via `alembic upgrade head` at session start, with tables truncated between tests and an in-memory `FakeArqPool` for deterministic worker verification.
 
 Ensure PostgreSQL is running (`docker compose up -d`), then execute:
 
 ```bash
+uv run ruff check .
+uv run mypy app
+uv run bandit -r app -ll
+uv run pip-audit
 uv run pytest -v
 ```
 
 To run a specific test module:
 
 ```bash
-uv run pytest tests/test_patch10_security_ledger_outbox_and_gaps.py -v
+uv run pytest tests/test_patch11_refund_caps_slots_pause_and_suspension.py -v
 ```
 
 ---

@@ -11,9 +11,13 @@ from app.core.database import get_db
 from app.core.security import require_roles
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import DeferredJob, dispatch_waiting_orders, enqueue_deferred_jobs
-from app.domain.ledger import post_dispute_refund_reversal
+from app.domain.ledger import credit_order_delivery, post_dispute_refund_reversal
 from app.domain.notifications import create_notification, enqueue_push_deliveries
-from app.domain.subscriptions import reconcile_failed_subscription_order, remaining_refundable_amount
+from app.domain.subscriptions import (
+    reconcile_failed_subscription_order,
+    remaining_refundable_amount,
+    remaining_target_refundable_amount,
+)
 from app.models import (
     AccountStatus,
     CustomerSubscription,
@@ -54,7 +58,7 @@ async def resolve_undeliverable_order(
     staff: User = Depends(require_roles(UserRole.SUPPORT, UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-096, FR-070, BR-014, BR-027, BR-028: Fault attribution, refund (order or subscription) & COD safeguard."""
+    """FR-096, FR-070, BR-014, BR-027, BR-028: Fault attribution, capped refund (order or subscription) & COD safeguard."""
     order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -87,19 +91,30 @@ async def resolve_undeliverable_order(
     ):
         paid_payment = (
             await db.execute(
-                select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
+                select(Payment).where(
+                    Payment.order_id == order.id,
+                    Payment.status == PaymentStatus.PAID,
+                    Payment.method == PaymentMethod.UPI,
+                )
             )
         ).scalars().first()
-        refund = Refund(
-            order_id=order.id,
-            payment_id=paid_payment.id if paid_payment else None,
-            amount=order.total_amount,
-            reason=f"Undeliverable ({body.fault_attribution.value} fault): {body.reason}",
-        )
-        db.add(refund)
-        await db.flush()
-        refund_id = str(refund.id)
-        refund_issued = True
+        if paid_payment is not None:
+            pay_rem = await remaining_refundable_amount(db, paid_payment)
+            target_rem = await remaining_target_refundable_amount(
+                db, max_amount=order.total_amount, order_id=order.id
+            )
+            amt = min(order.total_amount, pay_rem, target_rem)
+            if amt > Decimal("0.00"):
+                refund = Refund(
+                    order_id=order.id,
+                    payment_id=paid_payment.id,
+                    amount=amt,
+                    reason=f"Undeliverable ({body.fault_attribution.value} fault): {body.reason}",
+                )
+                db.add(refund)
+                await db.flush()
+                refund_id = str(refund.id)
+                refund_issued = True
 
     if body.fault_attribution == FaultAttribution.CUSTOMER and order.payment_method == PaymentMethod.COD:
         customer = (await db.execute(select(User).where(User.id == order.customer_id).with_for_update())).scalar_one()
@@ -159,7 +174,7 @@ async def issue_dispute_refund(
     staff: User = Depends(require_roles(UserRole.SUPPORT, UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-071 & OQ-019: Post-delivery or post-attribution dispute refund with audit trail & optional kitchen debit."""
+    """FR-071 & OQ-019: Post-delivery or post-attribution dispute refund with per-target cap & optional kitchen debit."""
     order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -168,6 +183,17 @@ async def issue_dispute_refund(
             status_code=409,
             detail=f"Dispute refunds apply to delivered or undeliverable orders (current: '{order.status.value}')",
         )
+
+    # Bug 1: Undeliverable orders must be attributed first so attribute-undeliverable cannot double-refund
+    if order.status == OrderStatus.UNDELIVERABLE:
+        resolution = (
+            await db.execute(select(UndeliverableResolution).where(UndeliverableResolution.order_id == order.id))
+        ).scalar_one_or_none()
+        if resolution is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Undeliverable order must be attributed via /operations/orders/{order_id}/attribute-undeliverable before issuing a dispute refund",
+            )
 
     linked_f = (
         await db.execute(select(SubscriptionFulfilment).where(SubscriptionFulfilment.order_id == order.id))
@@ -227,21 +253,28 @@ async def issue_dispute_refund(
     if not paid_payment:
         raise HTTPException(status_code=409, detail="No paid UPI payment found to refund for this order")
 
-    max_refundable = await remaining_refundable_amount(db, paid_payment)
-    if max_refundable <= Decimal("0.00"):
-        raise HTTPException(status_code=409, detail="Payment has already been fully refunded")
+    pay_refundable = await remaining_refundable_amount(db, paid_payment)
+    target_refundable = await remaining_target_refundable_amount(
+        db,
+        max_amount=default_cap,
+        order_id=None if linked_f is not None else order.id,
+        fulfilment_id=linked_f.id if linked_f is not None else None,
+    )
+    effective_cap = min(pay_refundable, target_refundable)
+    if effective_cap <= Decimal("0.00"):
+        raise HTTPException(status_code=409, detail="Order or meal has already been fully refunded")
 
     if body.amount is not None:
         if body.amount > default_cap:
             raise HTTPException(status_code=422, detail=f"Refund amount cannot exceed ₹{default_cap}")
-        if body.amount > max_refundable:
+        if body.amount > effective_cap:
             raise HTTPException(
                 status_code=409,
-                detail=f"Refund amount exceeds remaining refundable balance ₹{max_refundable}",
+                detail=f"Refund amount exceeds remaining refundable balance ₹{effective_cap}",
             )
         refund_amt = body.amount
     else:
-        refund_amt = min(default_cap, max_refundable)
+        refund_amt = effective_cap
 
     refund = Refund(
         order_id=None if linked_f is not None else order.id,
@@ -255,7 +288,13 @@ async def issue_dispute_refund(
 
     ledger_debited = False
     if body.debit_kitchen:
-        rev = await post_dispute_refund_reversal(db, order=order, refund=refund, subscription_id=sub_id)
+        rev = await post_dispute_refund_reversal(
+            db,
+            order=order,
+            refund=refund,
+            subscription_id=sub_id,
+            basis_amount=default_cap,
+        )
         ledger_debited = rev is not None
 
     db.add(
@@ -398,7 +437,7 @@ async def force_cancel_order(
     staff: User = Depends(require_roles(UserRole.ADMIN, UserRole.SUPPORT)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-071 & FR-082: Exception cancel with subscription reconciliation, optional refund & rider release."""
+    """FR-071 & FR-082: Exception cancel with subscription reconciliation, capped refund, kitchen credit on no-refund, & rider release."""
     order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -474,6 +513,7 @@ async def force_cancel_order(
         )
 
     refund_id: str | None = None
+    kitchen_credited = False
     is_sub_order, sub_refund_id = await reconcile_failed_subscription_order(
         db,
         order=order,
@@ -483,31 +523,52 @@ async def force_cancel_order(
     )
     if is_sub_order:
         refund_id = sub_refund_id
-    elif (
-        body.issue_refund
-        and order.payment_method == PaymentMethod.UPI
-        and order.payment_status == PaymentStatus.PAID
-    ):
-        paid_payment = (
-            await db.execute(
-                select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
-            )
-        ).scalars().first()
-        existing_refund = (
-            await db.execute(select(Refund).where(Refund.payment_id == paid_payment.id))
-            if paid_payment
-            else None
+        kitchen_credited = (
+            not body.issue_refund
+            and order.payment_method == PaymentMethod.UPI
+            and order.payment_status == PaymentStatus.PAID
         )
-        if not (existing_refund and existing_refund.scalars().first()):
-            refund = Refund(
-                order_id=order.id,
-                payment_id=paid_payment.id if paid_payment else None,
-                amount=order.total_amount,
-                reason=f"Support/Admin force-cancel refund: {body.reason}",
+    elif order.payment_method == PaymentMethod.UPI and order.payment_status == PaymentStatus.PAID:
+        if body.issue_refund:
+            paid_payment = (
+                await db.execute(
+                    select(Payment).where(
+                        Payment.order_id == order.id,
+                        Payment.status == PaymentStatus.PAID,
+                        Payment.method == PaymentMethod.UPI,
+                    )
+                )
+            ).scalars().first()
+            if paid_payment is not None:
+                pay_rem = await remaining_refundable_amount(db, paid_payment)
+                target_rem = await remaining_target_refundable_amount(
+                    db, max_amount=order.total_amount, order_id=order.id
+                )
+                amt = min(order.total_amount, pay_rem, target_rem)
+                if amt > Decimal("0.00"):
+                    refund = Refund(
+                        order_id=order.id,
+                        payment_id=paid_payment.id,
+                        amount=amt,
+                        reason=f"Support/Admin force-cancel refund: {body.reason}",
+                    )
+                    db.add(refund)
+                    await db.flush()
+                    refund_id = str(refund.id)
+        else:
+            # Bug 5: Mirror subscription no-refund policy so paid ordinary funds never strand with the platform
+            await credit_order_delivery(
+                db,
+                order=order,
+                reason_prefix="No-refund force-cancelled order",
             )
-            db.add(refund)
-            await db.flush()
-            refund_id = str(refund.id)
+            kitchen_credited = True
+
+    outcome_note = ""
+    if refund_id:
+        outcome_note = " (refund initiated)"
+    elif kitchen_credited:
+        outcome_note = " (closed without refund; kitchen credited)"
 
     db.add(
         OrderEvent(
@@ -515,8 +576,7 @@ async def force_cancel_order(
             status=OrderStatus.CANCELLED,
             actor_id=staff.id,
             actor_role=staff.role.value,
-            note=f"Force-cancelled from '{prior_status.value}': {body.reason}"
-            + (" (refund initiated)" if refund_id else ""),
+            note=f"Force-cancelled from '{prior_status.value}': {body.reason}{outcome_note}",
         )
     )
     record_audit(
@@ -530,6 +590,7 @@ async def force_cancel_order(
             "prior_status": prior_status.value,
             "refund_issued": refund_id is not None,
             "refund_id": refund_id,
+            "kitchen_credited": kitchen_credited,
         },
     )
 
@@ -586,6 +647,7 @@ async def force_cancel_order(
         "status": order.status.value,
         "refund_issued": refund_id is not None,
         "refund_id": refund_id,
+        "kitchen_credited": kitchen_credited,
     }
 
 

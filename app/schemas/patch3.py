@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.domain.geo import WEEKDAY_NAMES
+from app.domain.geo import WEEKDAY_NAMES, validate_meal_slots
 from app.models import (
     AccountStatus,
     DocumentVerificationStatus,
@@ -53,6 +53,7 @@ class PlatformConfigOut(ORMBase):
     subscription_auto_confirm: bool
     max_delivery_offer_attempts: int
     subscription_dispatch_lead_minutes: int
+    max_subscription_pause_days: int
 
 
 class PlatformConfigUpdate(BaseModel):
@@ -72,6 +73,7 @@ class PlatformConfigUpdate(BaseModel):
     subscription_auto_confirm: bool | None = None
     max_delivery_offer_attempts: int | None = Field(default=None, ge=1, le=10)
     subscription_dispatch_lead_minutes: int | None = Field(default=None, ge=15, le=240)
+    max_subscription_pause_days: int | None = Field(default=None, ge=1, le=180)
     reason: str = Field(min_length=3, max_length=300)
 
 
@@ -174,7 +176,14 @@ class MenuItemUpdate(BaseModel):
     prep_time_mins: int | None = Field(default=None, ge=5, le=180)
     portion_info: str | None = None
     allowed_order_types: list[str] | None = None
-    meal_slots: list[str] | None = None
+    meal_slots: list[str] | None = Field(default=None, min_length=1)
+
+    @field_validator("meal_slots")
+    @classmethod
+    def check_meal_slots(cls, v: list[str] | None) -> list[str] | None:
+        if v is not None:
+            return validate_meal_slots(v)
+        return v
 
     @model_validator(mode="after")
     def reject_null_required_fields(self):

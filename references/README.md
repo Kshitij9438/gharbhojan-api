@@ -20,7 +20,7 @@ references/
 
 ## Verification & Maintenance Rules
 
-1. **Code-Verified Only:** Every enum value, endpoint path, HTTP status code, constraint name, and worker job listed in `/references/` must match the live codebase at current Alembic `head` (`f6a7b8c9d0e1`).
+1. **Code-Verified Only:** Every enum value, endpoint path, HTTP status code, constraint name, and worker job listed in `/references/` must match the live codebase at current Alembic `head` (`a7b8c9d0e1f2`).
 2. **External Docs Policy:** For framework APIs (FastAPI, SQLAlchemy 2.x Async, Pydantic v2, Alembic, `arq`, `pwdlib`), check pinned versions in `pyproject.toml` / `uv.lock` and verify against official documentation before adopting new syntax or flags.
 3. **SRS Traceability:** Keep the approved SRS baseline in `references/srs/` (read-only archive). Record any intentional implementation defaults for Open Decisions (`OQ-001`–`OQ-020`) in `DECISIONS.md`, not by silently editing archived SRS files.
 4. **PR Drift Check:** Any PR modifying `app/models/`, `app/api/v1/`, `app/domain/`, or `app/workers/tasks.py` must update the corresponding reference file here and verify `uv run pytest -v` passes 100%.

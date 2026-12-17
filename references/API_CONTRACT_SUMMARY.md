@@ -1,7 +1,8 @@
 # API_CONTRACT_SUMMARY.md — Verified `/api/v1` Endpoints, RBAC & Security Contracts
 
 > **Mount Prefix:** All versioned routes mount under `/api/v1` in `app/main.py` (`GET /health` sits at root).  
-> **Auth Header:** `Authorization: Bearer <HS256 JWT>` (re-verifies `User.status == ACTIVE` on every request).
+> **Auth Header:** `Authorization: Bearer <HS256 JWT>` (re-verifies `User.status == ACTIVE` on every request).  
+> **Verified Against:** Alembic head `a7b8c9d0e1f2` (Patch 11).
 
 ---
 
@@ -15,25 +16,25 @@
 | `/auth` | `POST`/`GET`/`PATCH`/`DELETE /addresses` | `customer` | Full customer address CRUD scoped to `user.id`. |
 | `/customer` | `GET /kitchens`, `GET /kitchens/{kitchen_id}/menu` | Public / `customer` | Haversine radius filter, FSSAI filter, IST capacity hiding, penalty demotion. |
 | `/kitchen` | `POST /application`, `POST /application/documents`, `POST /application/submit` | `kitchen` | Checks coordinates inside locality radius; requires `valid_until` on `fssai_licence`; document upload restricted to `draft` / `correction_required` (`409` otherwise). |
-| `/kitchen` | `GET /me`, `PATCH /profile`, `PATCH /ops` | `kitchen` | `PATCH /ops` requires approved & active kitchen; fail-closed hours/days validation. |
-| `/kitchen` | `POST /menu`, `PATCH /menu/{id}`, `PATCH /menu/{id}/availability`, `DELETE /menu/{id}` | `kitchen` | Soft-deactivates (`is_active=false`) to preserve order snapshots; rejects `null` on required fields. |
+| `/kitchen` | `GET /me`, `PATCH /profile`, `PATCH /ops` | `kitchen` | `PATCH /ops` requires approved & active kitchen; fail-closed hours/days and taxonomy/clock `meal_slots` validation (`422`). |
+| `/kitchen` | `POST /menu`, `PATCH /menu/{id}`, `PATCH /menu/{id}/availability`, `DELETE /menu/{id}` | `kitchen` | Validates `meal_slots` (`422`); soft-deactivates (`is_active=false`) to preserve order snapshots; rejects `null` on required fields. |
 | `/orders` | `POST /quote`, `POST ""`, `POST /{id}/cancel`, `POST /{id}/payment/select` | `customer` | Quote previews exact fees & COD eligibility; `POST ""` creates `waiting_acceptance`. |
 | `/orders` | `GET ""`, `GET /{id}`, `GET /{id}/refunds` | Role-scoped | `INT-004` redaction applied; `support` reads write `audit_logs`. |
-| `/orders` | `POST /{id}/kitchen/{accept,reject,prepare,delay,ready,cancel}` | `kitchen` | `accept` rejects inactive/suspended or FSSAI-expired kitchens (`403`). |
+| `/orders` | `POST /{id}/kitchen/{accept,reject,prepare,delay,ready,cancel}` | `kitchen` | `accept`, `prepare`, and `ready` reject inactive/suspended or FSSAI-expired kitchens (`403`); `cancel` creates capped refunds and triggers auto-cancel of other pre-pickup orders if reliability auto-suspends kitchen. |
 | `/webhooks` | `POST /upi` | Gateway (HMAC) | Requires `X-Webhook-Signature` (`sha256=<hex>` or `<hex>`); idempotent & amount-checked. |
-| `/delivery` | `GET /me`, `GET /active`, `PATCH /availability` | `delivery` | Going online triggers waiting-order dispatch. |
+| `/delivery` | `GET /me`, `GET /active`, `PATCH /availability` | `delivery` | Going online triggers post-commit waiting-order dispatch. |
 | `/delivery` | `GET /offers`, `POST /offers/{id}/{accept,reject}` | `delivery` | `accept` enforces single active delivery via DB partial unique index (`409` on conflict). |
 | `/delivery` | `POST /orders/{id}/{pickup,complete,undeliverable}` | `delivery` | `complete` posts idempotent earned ledger credit; `undeliverable` escalates to operations. |
-| `/subscriptions` | `POST /plans`, `GET /kitchen/fulfilments`, `POST /fulfilments/{id}/dispatch` | `kitchen` | Plans validated against kitchen `meal_slots` & `operating_days`; dispatch restricted to today IST. |
+| `/subscriptions` | `POST /plans`, `GET /kitchen/fulfilments`, `POST /fulfilments/{id}/dispatch` | `kitchen` | Plans validate `slots` against taxonomy/clock and kitchen `meal_slots` & `operating_days`; manual dispatch requires `kitchen.is_open` (`409` if closed) and today IST. |
 | `/subscriptions` | `GET /plans` | Public | Filters out inactive or FSSAI-expired kitchens. |
-| `/subscriptions` | `POST ""`, `GET /mine`, `POST /{id}/payment/retry`, `POST /{id}/fulfilments/{fid}/pay`, `GET /{id}/refunds`, `POST /{id}/{pause-toggle,skip-next,cancel}` | `customer` | Capacity counts `active` + `pending_payment` + `paused`; skip refunds immediately; resume extends elapsed paused days. |
-| `/ledger` | `GET /kitchen/me` | `kitchen` | Returns `completed_order_count`, gross sales, commission, adjustments, refund reversals, platform fees, pending & settled totals. |
+| `/subscriptions` | `POST ""`, `GET /mine`, `POST /{id}/payment/retry`, `POST /{id}/fulfilments/{fid}/pay`, `GET /{id}/refunds`, `POST /{id}/{pause-toggle,skip-next,cancel}` | `customer` | Capacity counts `active` + `pending_payment` + `paused`; pause stamps `paused_at` and auto-cancels/refunds if resumed past `max_subscription_pause_days` (`409`); skip refunds immediately (capped); resume extends elapsed paused days. |
+| `/ledger` | `GET /kitchen/me` | `kitchen` | Returns positive `completed_order_count`, gross sales, commission, adjustments, isolated `refund_reversal:` reversals, platform fees, pending & settled totals. |
 | `/ledger` | `POST /admin/{platform-fee,adjustment,settle-payout}` | `admin` | All actions audited; settlement requires positive net pending balance (`409` on duplicate `provider_reference`). |
-| `/operations` | `POST /orders/{id}/{attribute-undeliverable,dispute-refund,force-cancel}`, `GET /kitchens/{id}/incidents` | `support`, `admin` | `force-cancel` returns `409` on `undeliverable`; `dispute-refund` supports optional kitchen debit. |
+| `/operations` | `POST /orders/{id}/{attribute-undeliverable,dispute-refund,force-cancel}`, `GET /kitchens/{id}/incidents` | `support`, `admin` | `dispute-refund` requires prior `UndeliverableResolution` for `undeliverable` orders (`409`) and enforces per-order/per-meal caps; `force-cancel` returns `409` on `undeliverable` and credits kitchen on paid ordinary orders when `issue_refund=false`. |
 | `/operations` | `POST /orders/{id}/manual-assign-partner` | `admin` | Requires active, online, idle delivery partner and order in `ready_for_pickup`. |
-| `/admin` | `GET /dashboard`, `GET`/`PATCH /config`, `POST`/`PATCH`/`GET /localities` | `admin` (read subset: `support`/`kitchen`/`customer`) | `PATCH /config` enforces `kitchen_incident_suspend_limit > kitchen_incident_warn_limit`; duplicate `(city, name)` locality returns `409`. |
-| `/admin` | `POST`/`GET /users`, `PATCH /users/{id}/status` | `admin` | Provisioning restricted to `delivery`/`support`/`admin`; suspension cascades to kitchen or active rider runs. |
-| `/admin` | `GET /kitchen-applications`, `GET /kitchen-applications/{id}/documents`, `POST /documents/{id}/review`, `POST /kitchen-applications/{id}/decision`, `GET /kitchens/compliance-review`, `PATCH /kitchens/{id}/fssai`, `POST /kitchens/{id}/suspend`, `GET /audit-logs` | `admin` | Queue redacts `file_key` & `document_number`; `/documents` endpoint audits every view; `decision=approved` overwrites `fssai_valid_until`. |
+| `/admin` | `GET /dashboard`, `GET`/`PATCH /config`, `POST`/`PATCH`/`GET /localities` | `admin` (read subset: `support`/`kitchen`/`customer`) | `PATCH /config` supports `max_subscription_pause_days` (`1..180`) and enforces `kitchen_incident_suspend_limit > kitchen_incident_warn_limit`; duplicate `(city, name)` locality returns `409`. |
+| `/admin` | `POST`/`GET /users`, `PATCH /users/{id}/status` | `admin` | Provisioning restricted to `delivery`/`support`/`admin` (`409` on duplicate phone/email); suspension cascades to kitchen (auto-cancelling pre-pickup orders) or active rider runs. |
+| `/admin` | `GET /kitchen-applications`, `GET /kitchen-applications/{id}/documents`, `POST /documents/{id}/review`, `POST /kitchen-applications/{id}/decision`, `GET /kitchens/compliance-review`, `PATCH /kitchens/{id}/fssai`, `POST /kitchens/{id}/suspend`, `GET /audit-logs` | `admin` | Queue redacts `file_key` & `document_number`; `/documents` audits every view; `decision=approved` overwrites `fssai_valid_until`; `suspend?is_active=false` auto-cancels/refunds pre-pickup orders and returns `cancelled_order_ids` & `active_delivery_order_ids`. |
 | `/reviews`, `/support` | Customer reviews, support tickets, public/internal notes, case search | Role-scoped | Reviews require `delivered` order (no kitchen replies); internal notes visible to `support`/`admin` only. |
 | `/notifications` | Device token CRUD, inbox list, mark-read, mark-all-read | Any authenticated | Transactional alerts bypass non-transactional opt-out preferences. |
 

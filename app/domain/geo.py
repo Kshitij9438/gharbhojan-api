@@ -109,6 +109,26 @@ def slot_serving_time(meal_slot: str) -> time | None:
     return None
 
 
+def validate_meal_slot(meal_slot: str) -> str:
+    """Bug 2: Every meal slot must map to the standard taxonomy or include a parseable clock time."""
+    cleaned = (meal_slot or "").strip()
+    if not cleaned:
+        raise ValueError("Meal slot cannot be empty")
+    if len(cleaned) > 24:
+        raise ValueError(f"Meal slot '{cleaned}' exceeds 24 characters")
+    if slot_serving_time(cleaned) is None:
+        raise ValueError(
+            f"Meal slot '{cleaned}' must match Breakfast, Lunch, Snacks, Dinner "
+            "or include an explicit clock time (e.g. 'Brunch 11:00 AM' or 'Late 22:30')"
+        )
+    return cleaned
+
+
+def validate_meal_slots(slots: list[str]) -> list[str]:
+    """Validate and deduplicate meal slot lists on write."""
+    return list(dict.fromkeys(validate_meal_slot(s) for s in slots))
+
+
 def is_slot_ready_for_dispatch(
     meal_slot: str,
     current_time: time,
@@ -116,7 +136,7 @@ def is_slot_ready_for_dispatch(
     lead_minutes: int = 60,
     grace_after_minutes: int = 60,
 ) -> bool:
-    """Bug 1: Dispatch only within [slot_time - lead_minutes, slot_time + grace_after_minutes] IST."""
+    """Dispatch only within [slot_time - lead_minutes, slot_time + grace_after_minutes] IST."""
     target = slot_serving_time(meal_slot)
     if target is None:
         return False

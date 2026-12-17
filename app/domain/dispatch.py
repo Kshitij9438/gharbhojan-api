@@ -7,12 +7,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.geo import haversine_km
 from app.domain.notifications import create_notification
+from app.domain.subscriptions import (
+    reconcile_failed_subscription_order,
+    remaining_refundable_amount,
+    remaining_target_refundable_amount,
+)
 from app.models import (
     AccountStatus,
     DeliveryAssignment,
     DeliveryOffer,
     DeliveryOfferStatus,
     DeliveryPartnerProfile,
+    FulfilmentStatus,
     Kitchen,
     KitchenIncident,
     KitchenIncidentType,
@@ -22,12 +28,29 @@ from app.models import (
     Order,
     OrderEvent,
     OrderStatus,
+    Payment,
+    PaymentMethod,
+    PaymentStatus,
     PlatformConfig,
+    Refund,
     User,
     UserRole,
 )
 
 DeferredJob = tuple[str, tuple[str, ...], int]
+
+PRE_PICKUP_STATUSES = (
+    OrderStatus.WAITING_ACCEPTANCE,
+    OrderStatus.PAYMENT_PENDING,
+    OrderStatus.PAYMENT_CONFIRMED,
+    OrderStatus.PREPARING,
+)
+
+IN_TRANSIT_STATUSES = (
+    OrderStatus.READY_FOR_PICKUP,
+    OrderStatus.PARTNER_ASSIGNED,
+    OrderStatus.PICKED_UP,
+)
 
 
 async def enqueue_deferred_jobs(arq_pool, jobs: list[DeferredJob]) -> None:
@@ -45,6 +68,155 @@ def _incident_cutoff(kitchen: Kitchen, cfg: PlatformConfig, now: datetime) -> da
     return window_start
 
 
+async def cancel_inflight_orders_on_kitchen_suspension(
+    db: AsyncSession,
+    *,
+    kitchen_id: uuid.UUID,
+    reason: str,
+    actor: User | None = None,
+    exclude_order_id: uuid.UUID | None = None,
+    out_notifications: list[Notification] | None = None,
+    out_refund_ids: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """
+    Bug 6: When a kitchen is suspended (manually, via owner suspension, or via reliability penalty),
+    auto-cancel and auto-refund all pre-pickup in-flight orders. Already-packed / in-transit orders
+    are left intact and surfaced to admins for explicit operational handling.
+    """
+    pre_stmt = (
+        select(Order)
+        .where(
+            Order.kitchen_id == kitchen_id,
+            Order.status.in_(PRE_PICKUP_STATUSES),
+        )
+        .with_for_update()
+    )
+    if exclude_order_id is not None:
+        pre_stmt = pre_stmt.where(Order.id != exclude_order_id)
+
+    pre_orders = (await db.execute(pre_stmt)).scalars().all()
+    cancelled_order_ids: list[str] = []
+
+    for order in pre_orders:
+        prior_status = order.status
+        order.status = OrderStatus.CANCELLED
+        order.failure_reason = f"Kitchen suspended: {reason}"
+
+        pending_payments = (
+            await db.execute(
+                select(Payment).where(
+                    Payment.order_id == order.id,
+                    Payment.status == PaymentStatus.PENDING,
+                )
+            )
+        ).scalars().all()
+        for p in pending_payments:
+            p.status = PaymentStatus.EXPIRED
+
+        refund_id: str | None = None
+        is_sub_order, sub_refund_id = await reconcile_failed_subscription_order(
+            db,
+            order=order,
+            target_status=FulfilmentStatus.CANCELLED,
+            reason=f"Auto-refund — kitchen suspended: {reason}",
+            issue_refund=True,
+        )
+        if is_sub_order:
+            refund_id = sub_refund_id
+        elif order.payment_method == PaymentMethod.UPI and order.payment_status == PaymentStatus.PAID:
+            paid_payment = (
+                await db.execute(
+                    select(Payment).where(
+                        Payment.order_id == order.id,
+                        Payment.status == PaymentStatus.PAID,
+                        Payment.method == PaymentMethod.UPI,
+                    )
+                )
+            ).scalars().first()
+            if paid_payment is not None:
+                pay_rem = await remaining_refundable_amount(db, paid_payment)
+                target_rem = await remaining_target_refundable_amount(
+                    db, max_amount=order.total_amount, order_id=order.id
+                )
+                amt = min(order.total_amount, pay_rem, target_rem)
+                if amt > Decimal("0.00"):
+                    refund = Refund(
+                        order_id=order.id,
+                        payment_id=paid_payment.id,
+                        amount=amt,
+                        reason=f"Auto-refund — kitchen suspended: {reason}",
+                    )
+                    db.add(refund)
+                    await db.flush()
+                    refund_id = str(refund.id)
+
+        if refund_id is not None and out_refund_ids is not None:
+            out_refund_ids.append(refund_id)
+
+        db.add(
+            OrderEvent(
+                order_id=order.id,
+                status=OrderStatus.CANCELLED,
+                actor_id=actor.id if actor else None,
+                actor_role=actor.role.value if actor else "system",
+                note=(
+                    f"Auto-cancelled from '{prior_status.value}' due to kitchen suspension: {reason}"
+                    + (" (full refund initiated)" if refund_id else "")
+                ),
+            )
+        )
+        notif = await create_notification(
+            db,
+            user_id=order.customer_id,
+            category=NotificationCategory.ORDER,
+            title=f"Order {order.order_code} cancelled",
+            body=(
+                "This kitchen was temporarily suspended before your order could be dispatched."
+                + (" Full refund initiated." if refund_id else "")
+            ),
+            entity_type="order",
+            entity_id=str(order.id),
+            is_transactional=True,
+        )
+        if out_notifications is not None:
+            out_notifications.append(notif)
+        cancelled_order_ids.append(str(order.id))
+
+    transit_stmt = select(Order.id).where(
+        Order.kitchen_id == kitchen_id,
+        Order.status.in_(IN_TRANSIT_STATUSES),
+    )
+    if exclude_order_id is not None:
+        transit_stmt = transit_stmt.where(Order.id != exclude_order_id)
+
+    active_delivery_order_ids = [str(oid) for oid in (await db.execute(transit_stmt)).scalars().all()]
+
+    if active_delivery_order_ids:
+        admin_ids = (
+            await db.execute(
+                select(User.id).where(User.role == UserRole.ADMIN, User.status == AccountStatus.ACTIVE)
+            )
+        ).scalars().all()
+        for admin_id in admin_ids:
+            alert = await create_notification(
+                db,
+                user_id=admin_id,
+                category=NotificationCategory.KITCHEN,
+                title="Suspended kitchen has in-transit orders",
+                body=(
+                    f"{len(active_delivery_order_ids)} order(s) were already ready/in-transit when "
+                    f"kitchen {kitchen_id} was suspended and require ops review."
+                ),
+                entity_type="kitchen_suspension_transit",
+                entity_id=str(kitchen_id),
+                is_transactional=True,
+            )
+            if out_notifications is not None:
+                out_notifications.append(alert)
+
+    return cancelled_order_ids, active_delivery_order_ids
+
+
 async def record_kitchen_incident(
     db: AsyncSession,
     *,
@@ -52,6 +224,8 @@ async def record_kitchen_incident(
     order_id: uuid.UUID,
     incident_type: KitchenIncidentType,
     cfg: PlatformConfig,
+    out_notifications: list[Notification] | None = None,
+    out_refund_ids: list[str] | None = None,
 ) -> KitchenIncident:
     """FR-097 & BR-029: Rolling-window reliability tracking; resets on admin reinstatement."""
     now = datetime.now(UTC)
@@ -79,6 +253,15 @@ async def record_kitchen_incident(
         kitchen.is_active = False
         kitchen.is_open = False
         note = f"Kitchen auto-suspended after {total_incidents} reliability incidents in window"
+        await cancel_inflight_orders_on_kitchen_suspension(
+            db,
+            kitchen_id=kitchen_id,
+            reason=note,
+            actor=None,
+            exclude_order_id=order_id,
+            out_notifications=out_notifications,
+            out_refund_ids=out_refund_ids,
+        )
 
     incident = KitchenIncident(
         kitchen_id=kitchen_id,
@@ -122,7 +305,7 @@ async def _notify_admins_escalation(
     reason: str,
     out_notifications: list[Notification] | None = None,
 ) -> None:
-    """Bug 6 & FR-060: Alert active admins once per order when auto-dispatch needs manual intervention."""
+    """FR-060: Alert active admins once per order when auto-dispatch needs manual intervention."""
     already_sent = (
         await db.execute(
             select(Notification.id).where(

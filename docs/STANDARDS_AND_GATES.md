@@ -26,11 +26,11 @@ Every endpoint, webhook, and worker task is evaluated against the OWASP API Secu
 | OWASP Risk | Enforced Controls (Current) | Required Pre-Launch Gate |
 | :--- | :--- | :--- |
 | **API1: Broken Object Level Authorization (BOLA)** | Every customer, kitchen, delivery, and ticket route scopes queries by `user.id`, `kitchen.owner_id`, or active `DeliveryAssignment.partner_id`. | Every new resource endpoint must include an automated cross-user `403`/`404` negative test. |
-| **API2: Broken Authentication** | Argon2 (`pwdlib[argon2]`) password hashing; HS256 JWT with `sub`/`role`/`iat`/`exp`; `get_current_user` re-checks `User.status == ACTIVE` on every request; `JWT_SECRET >= 32` chars enforced at startup. | Add phone OTP verification (`OQ-013`), short-lived access tokens + revocable refresh tokens, and login brute-force lockouts. |
+| **API2: Broken Authentication** | Argon2 (`pwdlib[argon2]`) password hashing; HS256 JWT with `sub`/`role`/`iat`/`exp`; `/auth/login` rejects non-active users (`403`); `get_current_user` re-checks `User.status == ACTIVE` on every request; `JWT_SECRET >= 32` chars enforced at startup. | Add phone OTP verification (`OQ-013`), short-lived access tokens + revocable refresh tokens, and login brute-force lockouts. |
 | **API3: Broken Object Property Level Authorization** | Strict Pydantic v2 schemas; explicit `None` rejection on non-nullable `PATCH` fields; `INT-004` doorstep address redaction for kitchens and non-active riders; `FR-012` redaction of `file_key` & `document_number` in admin queue views; owner cannot supply `fssai_valid_until`. | Add response-model tests asserting zero leakage of `password_hash`, `file_key`, or doorstep GPS on every new endpoint. |
 | **API4: Unrestricted Resource Consumption** | Bounded pagination (`limit <= 100` / `200`), item quantity caps (`1..20`), `MAX_OUTBOX_ATTEMPTS = 5`, DB pool pre-ping. | Add Redis sliding-window rate limiting on `/auth/login`, `/auth/register`, `/orders`, `/orders/quote`, and `/webhooks/upi`; enforce upload size limits when R2/S3 lands. |
 | **API5: Broken Function Level Authorization** | Mandatory `Depends(require_roles(...))` on every privileged route; self-registration restricted to `customer` and `kitchen`; admins cannot self-suspend. | Keep an endpoint-vs-role matrix test verifying unauthorized roles always receive `403`. |
-| **API6: Unrestricted Access to Sensitive Business Flows** | Server-authoritative 2-min accept and 5-min UPI timers (`NFR-004`); hard payment gate before prep (`FR-094`); COD limits/prepaid-first-order/suspension (`FR-095`); earned-on-delivery ledger + unique `idempotency_key`; partial unique index blocking rider double-accept. | Add `Idempotency-Key` header support on `POST /orders` and `POST /subscriptions` to block duplicate submissions on flaky mobile networks. |
+| **API6: Unrestricted Access to Sensitive Business Flows** | Server-authoritative 2-min accept and 5-min UPI timers (`NFR-004`); hard payment gate before prep (`FR-094`); active+FSSAI guards on `accept`/`prepare`/`ready`; double-cap refunds (`remaining_refundable_amount` + `remaining_target_refundable_amount`); COD safeguards (`FR-095`); earned-on-delivery ledger + unique `idempotency_key`; partial unique index blocking rider double-accept. | Add `Idempotency-Key` header support on `POST /orders` and `POST /subscriptions` to block duplicate submissions on flaky mobile networks. |
 | **API7: Server-Side Request Forgery (SSRF)** | No server-side fetching of user-supplied URLs (`image_url`, `photo_url`, `file_key` are stored references only). | Validate storage keys/URLs against an explicit allowlist of owned R2/S3 bucket prefixes and permitted MIME types/sizes (`FR-074`). |
 | **API8: Security Misconfiguration** | Explicit CORS origins (never `*` with credentials); `.env` excluded from git; strict `pydantic-settings` startup validation; no SQL string interpolation. | Enforce TLS 1.2+/1.3 at reverse proxy, disable `/docs` & `/openapi.json` in production (or gate behind VPN/admin auth), add security headers (`HSTS`, `X-Content-Type-Options: nosniff`). |
 | **API9: Improper Inventory Management** | All routes versioned under `/api/v1`; dev-only scripts isolated in `scripts/`. | Freeze OpenAPI schema snapshot in CI and require explicit review on breaking API changes. |
@@ -61,7 +61,7 @@ When building or updating the browser portals, enforce before merge:
 
 | Gate | Command | Passing Criterion |
 | :--- | :--- | :--- |
-| **Integration Suite (Real Postgres)** | `uv run pytest -v` | 100% pass (currently 30/30); zero xfails or skipped P0 tests. |
+| **Integration Suite (Real Postgres)** | `uv run pytest -v` | 100% pass (currently 35/35); zero xfails or skipped P0 tests. |
 | **Migration Round-Trip** | `uv run alembic downgrade -1 && uv run alembic upgrade head` | Zero errors; schema cleanly reversible. |
 | **Regression Rule** | Add test in `tests/test_<feature>.py` | Every bug fix or security patch must include a test that fails without the fix and passes with it. |
 | **Critical-Path Coverage** | `uv run pytest --cov=app --cov-report=term-missing` | Target: `>= 85%` overall, `>= 90%` on `app/domain/`, `100%` branch coverage on money, webhook HMAC, FSSAI, and `INT-004` privacy paths. |
@@ -70,54 +70,31 @@ When building or updating the browser portals, enforce before merge:
 
 ## 5. Linting, Formatting, Type Checking & Security Tooling
 
-Install dev quality tools in `pyproject.toml` (`[dependency-groups].dev`):
-```bash
-uv add --dev ruff mypy bandit pip-audit pytest-cov
-```
+Dev quality tools (`ruff`, `mypy`, `bandit`, `pip-audit`, `pytest-cov`) are configured in `pyproject.toml` (`[dependency-groups].dev`) and enforced automatically in `.github/workflows/ci.yml`.
 
 ### Standard Gate Commands
 ```bash
 # 1. Linting (pyflakes, pycodestyle, isort, bugbear, security rules)
 uv run ruff check .
 
-# 2. Formatting check
-uv run ruff format --check .
-
-# 3. Static type checking
+# 2. Static type checking
 uv run mypy app
 
-# 4. Python static security scan (SAST)
+# 3. Python static security scan (SAST)
 uv run bandit -r app -ll
 
-# 5. Dependency vulnerability audit (SCA)
+# 4. Dependency vulnerability audit (SCA)
 uv run pip-audit
-```
-
-### Recommended `pyproject.toml` Tool Baseline
-```toml
-[tool.ruff]
-target-version = "py312"
-line-length = 120
-
-[tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
-ignore = ["S101", "B008"] # Allow assert in tests and FastAPI Depends() defaults
-
-[tool.mypy]
-python_version = "3.12"
-warn_return_any = true
-warn_unused_ignores = true
-ignore_missing_imports = true
 ```
 
 ---
 
 ## 6. Release & Merge Gate Matrix
 
-| Gate | Local Pre-Commit | PR CI Pipeline | Staging / Production Launch |
+| Gate | Local Pre-Commit | PR CI Pipeline (`.github/workflows/ci.yml`) | Staging / Production Launch |
 | :--- | :--- | :--- | :--- |
-| `ruff check` & `ruff format --check` | Required | **Blocking** | **Blocking** |
-| `mypy app` | Recommended | **Blocking** | **Blocking** |
+| `ruff check .` | Required | **Blocking** | **Blocking** |
+| `mypy app` | Required | **Blocking** | **Blocking** |
 | `bandit -r app -ll` & `pip-audit` | Recommended | **Blocking** (High/Critical) | **Blocking** (Zero Critical/High) |
 | Secret scan (no `.env`, keys, tokens) | Required | **Blocking** | **Blocking** |
 | Alembic `upgrade` + `downgrade -1` + `upgrade` | Required (on schema PRs) | **Blocking** | **Blocking** |

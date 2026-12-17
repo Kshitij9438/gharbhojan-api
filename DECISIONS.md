@@ -18,7 +18,7 @@
 ### ADR-002: UTC Storage with IST (`Asia/Kolkata`) Business Calendars & Server Clocks
 - **Status:** Accepted
 - **Context:** SRS `NFR-004` and §5.2 mandate server-authoritative timers (2-minute kitchen acceptance, 5-minute UPI payment window) with no reliance on client clocks, while daily order capacities, operating hours, meal slots, and FSSAI expiry dates follow Indian local dates.
-- **Decision:** Store all `DateTime(timezone=True)` columns in UTC (`datetime.now(timezone.utc)`). Centralize all Indian date/clock calculations in `app/domain/geo.py` (`ist_now()`, `ist_today()`, `Asia/Kolkata`) and stamp `orders.service_date` in IST.
+- **Decision:** Store all `DateTime(timezone=True)` columns in UTC (`datetime.now(UTC)`). Centralize all Indian date/clock calculations in `app/domain/geo.py` (`ist_now()`, `ist_today()`, `Asia/Kolkata`) and stamp `orders.service_date` in IST.
 - **Consequences:** Eliminates midnight UTC/IST capacity drift and client-clock tampering. Both request handlers and background workers check deadlines against server UTC.
 
 ---
@@ -26,15 +26,15 @@
 ### ADR-003: Earned-on-Delivery Subscription Accounting & Ledger Idempotency Keys
 - **Status:** Accepted (Supersedes upfront `FULL_PLAN` kitchen credit from Slice 4)
 - **Context:** Crediting a kitchen 100% upfront when a customer bought a 20–31 day `FULL_PLAN` subscription allowed immediate payout settlement of unearned funds, creating counterparty clawback risk and negative kitchen balances upon subsequent skips, misses, or cancellations.
-- **Decision:** Activate `FULL_PLAN` subscriptions in `webhooks.py` without posting a kitchen ledger credit. Credit the kitchen `1/N` per meal only upon `DELIVERED` (or explicit no-refund closure) via `app/domain/ledger.py`, protected by a unique `kitchen_ledger_entries.idempotency_key`.
-- **Consequences:** Aligns with `FR-085` (commission tied to completed orders), eliminates unearned payout risk, guarantees zero negative clawbacks on cancellation, and simplifies skip/miss/cancel reconciliation.
+- **Decision:** Activate `FULL_PLAN` subscriptions in `webhooks.py` without posting a kitchen ledger credit. Credit the kitchen `1/N` per meal only upon `DELIVERED` (or explicit no-refund closure) via `app/domain/ledger.py`, protected by a unique `kitchen_ledger_entries.idempotency_key`. Patch 11 (`a7b8c9d0e1f2`) adds an idempotent data migration reversing unearned portions of any legacy pre-Patch-10 upfront credits (`legacy_sub_unearned_reversal:<ledger_id>`).
+- **Consequences:** Aligns with `FR-085` (commission tied to completed orders), eliminates unearned payout risk, guarantees zero negative clawbacks on cancellation, and safely migrates existing staging/production databases.
 
 ---
 
 ### ADR-004: Postgres-as-Outbox for Refunds & Push Notifications
 - **Status:** Accepted
 - **Context:** Enqueuing `arq` jobs (`process_refund`, `deliver_push_notification`) after `db.commit()` avoids uncommitted-read races, but a Redis outage between commit and enqueue would strand `INITIATED` refunds or `QUEUED` notifications indefinitely.
-- **Decision:** Instead of introducing a separate generic `outbox_events` table, treat `refunds` (`status = 'initiated'`) and `notifications` (`push_eligible = true AND delivery_status = 'queued'`) as durable Postgres outboxes. Add `attempt_count` and `next_retry_at` columns and sweep stuck records older than 15 seconds inside `sweep_overdue_timers` (capped at `MAX_OUTBOX_ATTEMPTS = 5`).
+- **Decision:** Instead of introducing a separate generic `outbox_events` table, treat `refunds` (`status = 'initiated'`) and `notifications` (`push_eligible = true AND delivery_status = 'queued'`) as durable Postgres outboxes. Add `attempt_count` and `next_retry_at` columns and sweep stuck records older than 15 seconds inside `sweep_overdue_timers` (capped at `MAX_OUTBOX_ATTEMPTS = 5`). Delivery offer timeout jobs are likewise collected as `DeferredJob` tuples and enqueued strictly after `db.commit()`.
 - **Consequences:** Achieves transactional outbox durability with minimal schema surface and reuses the existing 1-minute safety-net cron.
 
 ---
@@ -52,21 +52,21 @@
 
 ---
 
-### ADR-006: Fail-Closed Operating Schedules & Slot-Windowed Subscription Auto-Dispatch
+### ADR-006: Fail-Closed Operating Schedules, Validated Meal Slots & Slot-Windowed Auto-Dispatch
 - **Status:** Accepted
-- **Context:** Early implementations failed open on unparseable `operating_hours` or empty `operating_days`, and fired subscription auto-dispatch right after midnight IST—causing overnight acceptance timeouts and automatic kitchen suspensions when `subscription_auto_confirm = false`.
+- **Context:** Early implementations failed open on unparseable `operating_hours` or empty `operating_days`, accepted free-text meal slot names (`"Brunch"`) that never matched auto-dispatch timing, and fired subscription auto-dispatch right after midnight IST.
 - **Decision:**
-  1. Validate `operating_hours` (`HH:MM AM - HH:MM PM` or `HH:MM - HH:MM`, distinct start/end) and non-empty `operating_days` (`Mon`..`Sun`) on write, and fail closed at runtime.
-  2. Auto-dispatch due subscription meals only inside `[slot_time - subscription_dispatch_lead_minutes, slot_time + 60m]` IST (default 60-minute lead against `Breakfast 08:00`, `Lunch 12:30`, `Snacks 16:30`, `Dinner 19:30`), and only when the kitchen is approved, active, open, FSSAI-valid, and within operating days/hours.
+  1. Validate `operating_hours` (`HH:MM AM - HH:MM PM` or `HH:MM - HH:MM`, distinct start/end), non-empty `operating_days` (`Mon`..`Sun`), and `meal_slots` / `slots` (must match `Breakfast`/`Lunch`/`Snacks`/`Dinner` or include a parseable clock time like `"Brunch 11:00 AM"`) on write, and fail closed at runtime.
+  2. Auto-dispatch due subscription meals only inside `[slot_time - subscription_dispatch_lead_minutes, slot_time + 60m]` IST, and only when the kitchen is approved, active, open, FSSAI-valid, and within operating days/hours. Manual dispatch likewise requires `kitchen.is_open == True`.
   3. Subscription acceptance timeouts in manual-accept mode refund the customer and reconcile the fulfilment without creating a `KitchenIncident`.
-- **Consequences:** Prevents midnight alert storms and unfair kitchen reliability penalties while guaranteeing paid meals are materialized on time.
+- **Consequences:** Eliminates silent missed-meal refunds from unscheduled custom slots, prevents midnight alert storms, and keeps manual and automated dispatch eligibility aligned.
 
 ---
 
 ### ADR-007: Authoritative FSSAI Compliance & No Unverified Backfills
 - **Status:** Accepted (Supersedes synthetic 90-day FSSAI backfill from Patch 8)
 - **Context:** Allowing kitchen owners to submit `fssai_valid_until` on draft creation (or fabricating a `+90 days` date during migration) risked keeping unverified or expired kitchens orderable (`NFR-018`).
-- **Decision:** Remove `fssai_valid_until` from `KitchenCreateRequest`, require `valid_until` on `fssai_licence` document uploads, always overwrite `kitchen.fssai_valid_until` from the verified FSSAI document on approval, and route approved kitchens lacking verified proof to `GET /admin/kitchens/compliance-review` + audited `PATCH /admin/kitchens/{id}/fssai`.
+- **Decision:** Remove `fssai_valid_until` from `KitchenCreateRequest`, require `valid_until` on `fssai_licence` document uploads, always overwrite `kitchen.fssai_valid_until` from the verified FSSAI document on approval, sync any mismatched pre-Patch-10 dates in Patch 11 (respecting audited admin renewals), and route approved kitchens lacking verified proof to `GET /admin/kitchens/compliance-review` + audited `PATCH /admin/kitchens/{id}/fssai`.
 - **Consequences:** Zero unverified compliance grace windows; full audit trail for every FSSAI update and compliance flag.
 
 ---
@@ -82,9 +82,21 @@
 ---
 
 ### ADR-009: Thin Provider Adapter Boundary (Pending Implementation)
-- **Status:** Proposed (Next milestone after CI/hardening)
+- **Status:** Proposed (Next milestone)
 - **Context:** UPI gateway, refunds, push notifications, and object storage are currently dev stubs.
 - **Decision:** Introduce thin Python `Protocol` interfaces (`PaymentProvider`, `PushProvider`, `StorageProvider`) toggled via environment settings (`dev` vs `razorpay`/`cashfree`, `expo`/`fcm`, `s3`/`r2`) so all automated tests stay fast and offline while staging/production use real rails.
+
+---
+
+### ADR-010: Pause Expiry Cap, Kitchen Suspension In-Flight Policy & Double-Cap Refund Safety
+- **Status:** Accepted (Patch 11)
+- **Context:** Paused subscriptions could hold plan capacity and prepaid funds indefinitely; suspending a kitchen left in-flight orders unaddressed; ordinary paid orders force-cancelled with `issue_refund=false` stranded funds; and unattributed undeliverable disputes or repeated `FULL_PLAN` disputes risked double refunds or pool drain.
+- **Decision:**
+  1. **Bounded Pause:** Track `customer_subscriptions.paused_at` and `platform_config.max_subscription_pause_days` (default `30`). Auto-cancel stale paused plans in `expire_paused_subscriptions` (and synchronously on late resume), freeing capacity and issuing capped pro-rata refunds.
+  2. **Kitchen Suspension Policy:** Guard `kitchen/prepare` and `kitchen/ready` with active + FSSAI checks (`403`). On kitchen suspension (direct, via owner suspension, or via reliability auto-suspend), automatically cancel and refund all pre-pickup orders (`waiting_acceptance`, `payment_pending`, `payment_confirmed`, `preparing`), while keeping packed/in-transit orders (`ready_for_pickup`, `partner_assigned`, `picked_up`) intact and alerting admins.
+  3. **No Stranded Funds:** Ordinary paid UPI orders force-cancelled with `issue_refund=false` credit the kitchen via `credit_order_delivery` (mirroring subscription meals) and record `kitchen_credited: true` in audit logs.
+  4. **Double-Cap Refunds:** Require `UndeliverableResolution` before `dispute-refund` on `UNDELIVERABLE` orders, enforce both payment-level (`remaining_refundable_amount`) and per-target (`remaining_target_refundable_amount`) caps across every refund path, and compute `FULL_PLAN` dispute ledger reversals against the `1/N` meal share.
+- **Consequences:** Closes all remaining accounting, refund-cap, and suspension edge cases before live payment adapter integration.
 
 ---
 
@@ -94,24 +106,24 @@
 | :--- | :--- | :--- | :--- |
 | `OQ-001` | Kitchen prep start trigger | Hard-gated until UPI verified or COD selected (`FR-094`, `BR-026`). | **Resolved in SRS v1.1** |
 | `OQ-002` | 5-min UPI expiry outcome | Auto-cancels order, marks payment `expired`, releases kitchen capacity. | Implemented default — **needs stakeholder sign-off** |
-| `OQ-003` | Subscription billing, skips & pauses | Skip immediately refunds prepaid meal (`1/N` or per-meal, no cut-off time yet); pause holds plan capacity and extends elapsed paused days forward on resume; cancel refunds remaining unserved meals. | Implemented default — **needs cut-off & policy sign-off** |
+| `OQ-003` | Subscription billing, skips & pauses | Skip immediately refunds prepaid meal (`1/N` or per-meal, no cut-off time yet); pause holds plan capacity up to `max_subscription_pause_days` (default `30d`), extends elapsed paused days forward on resume, and auto-cancels with pro-rata refund on pause expiry; cancel refunds remaining unserved meals. | Implemented configurable — **needs cut-off & policy sign-off** |
 | `OQ-004` | Subscription meal acceptance | Configurable via `PlatformConfig.subscription_auto_confirm` (default `true`); manual-accept (`false`) skips double payment and does not log kitchen incidents on timeout. | Implemented configurable — **needs ops sign-off** |
 | `OQ-005` | Kitchen platform subscription | One-off admin platform-fee ledger charges supported (`FR-086`); recurring fee plans/tiers pending. | Pending finance sign-off |
 | `OQ-006` | Commission rules | Single `PlatformConfig.commission_rate` (default `12%`) snapshotted on orders; effective-dated rules & GST treatment pending. | Pending finance sign-off |
 | `OQ-007` | Delivery fee rules | Straight-line Haversine distance (`base + per_km * km`) per locality; road-routing API pending. | Pending ops sign-off |
-| `OQ-008` | Kitchen payouts | Manual admin settlement (`POST /ledger/admin/settle-payout`) with unique `provider_reference`; cadence/automated bank transfers pending. | Pending finance sign-off |
+| `OQ-008` | Kitchen payouts | Manual admin settlement (`POST /ledger/admin/settle-payout`) with unique `provider_reference` (`409` on duplicate); cadence/automated bank transfers pending. | Pending finance sign-off |
 | `OQ-009` | Delivery partner settlement | Per-offer payout (`delivery_base_payout + distance * delivery_per_km_payout`) recorded on `DeliveryOffer`; partner payout ledger & COD cash reconciliation pending. | Pending ops sign-off |
 | `OQ-010` | Partner offer timeout & retries | Configurable via `delivery_offer_seconds` (default `60s`) and `max_delivery_offer_attempts` (default `3`, excluding accepted offers from later-suspended riders). | Implemented configurable — **needs ops sign-off** |
 | `OQ-011` | Delay thresholds | Multiple ETA revisions allowed with customer notifications; customer delay-cancellation remains disabled (`FR-041`). | Pending ops sign-off |
-| `OQ-012` | Subscription meal slots | Standard taxonomy defaults (`Breakfast 08:00`, `Lunch 12:30`, `Snacks 16:30`, `Dinner 19:30` IST) + configurable `subscription_dispatch_lead_minutes` (default `60`). | Implemented default — **needs product sign-off** |
+| `OQ-012` | Subscription meal slots | Standard taxonomy defaults (`Breakfast 08:00`, `Lunch 12:30`, `Snacks 16:30`, `Dinner 19:30` IST) or custom slots with explicit clock time (enforced on write) + configurable `subscription_dispatch_lead_minutes` (default `60`). | Implemented default — **needs product sign-off** |
 | `OQ-013` | Auth & identity method | Phone + Argon2 password + HS256 JWT; phone OTP, rate limiting, and refresh/revocation tokens pending. | Pending security/product sign-off |
 | `OQ-014` | Supported OS & accessibility | Client/portal concern; WCAG 2.2 AA target tracked in `docs/STANDARDS_AND_GATES.md`. | Pending QA sign-off |
 | `OQ-015` | Initial locality boundaries | Locality center + radius in `localities` table; kitchen coordinates validated within locality radius on draft creation. | Implemented — **needs pilot geo config** |
 | `OQ-016` | Scale targets | Sized for 20–50 kitchens; load-test profile pending. | Pending engineering/product sign-off |
 | `OQ-017` | Regulatory / FSSAI model | Mandatory FSSAI doc verification, authoritative expiry enforcement, public display, and admin compliance review queue implemented. | Pending legal sign-off |
 | `OQ-018` | COD limits & abuse controls | Configurable via `PlatformConfig`: `max_cod_amount=500`, `cod_require_prepaid_first_order=true`, `cod_max_failed_before_suspend=2`, `cod_suspension_days=14`. | Implemented configurable — **needs ops sign-off** |
-| `OQ-019` | Customer-fault undeliverable | Default: no automatic refund on `customer` fault (kitchen earns meal credit); Support can issue an audited post-attribution exception refund via `POST /operations/orders/{id}/dispute-refund` (`FR-071`). | Implemented with Support override — **needs legal/ops sign-off** |
-| `OQ-020` | Kitchen reliability penalties | Configurable rolling window (`incident_window_days=30`), `warn_limit=1`, `suspend_limit=3`, reset via `penalty_reset_at` on admin reinstatement. | Implemented configurable — **needs ops sign-off** |
+| `OQ-019` | Customer-fault undeliverable | Default: no automatic refund on `customer` fault (kitchen earns meal credit); Support can issue an audited post-attribution exception refund via `POST /operations/orders/{id}/dispute-refund` (`FR-071`, capped per order/meal). | Implemented with Support override — **needs legal/ops sign-off** |
+| `OQ-020` | Kitchen reliability penalties | Configurable rolling window (`incident_window_days=30`), `warn_limit=1`, `suspend_limit=3`, reset via `penalty_reset_at` on admin reinstatement; auto-suspension cancels & refunds pre-pickup orders. | Implemented configurable — **needs ops sign-off** |
 
 ---
 
@@ -131,4 +143,6 @@
 | **Patch 7** | `c3d4e5f6a7b8` | Seeded default `PlatformConfig`, subscription fulfilment → real `Order` delivery leg, missed-meal cron refunds, dispatch retry + admin escalation, mid-delivery partner suspension handling, operating days/hours/slot rules. | 21 passed |
 | **Patch 8** | `d4e5f6a7b8c9` | Shared failed-subscription-order reconciliation hook, manual-accept subscription fix, kitchen fulfilment list + auto-dispatch cron, partial unique index preserving assignment history, fail-closed operating hours, refund capping, `COMPLETED` subscription status. | 24 passed |
 | **Patch 9** | `e5f6a7b8c9d0` | Slot-windowed auto-dispatch + non-penalized subscription timeouts, removed synthetic FSSAI backfill + added admin FSSAI compliance review queue, immediate skip refunds + pause forward-extension + paused capacity counting, per-meal UPI expiry, capped ledger reversals. | 27 passed |
-| **Patch 10** | `f6a7b8c9d0e1` | Authoritative FSSAI overwrite on approval, **earned-on-delivery** subscription ledger with unique `idempotency_key`, Postgres-as-outbox sweep for stuck refunds/pushes, active-only rider address privacy, retried-offer 500 fix, suspended-kitchen accept block, `is_veg` on plans, partial unique index on active partner, null-PATCH guards, `POST /orders/quote`, address edit/delete, Support `dispute-refund`. | **30 passed** |
+| **Patch 10** | `f6a7b8c9d0e1` | Authoritative FSSAI overwrite on approval, **earned-on-delivery** subscription ledger with unique `idempotency_key`, Postgres-as-outbox sweep for stuck refunds/pushes, active-only rider address privacy, retried-offer 500 fix, suspended-kitchen accept block, `is_veg` on plans, partial unique index on active partner, null-PATCH guards, `POST /orders/quote`, address edit/delete, Support `dispute-refund`. | 30 passed |
+| **Hygiene + CI** | `f6a7b8c9d0e1` | Blocked suspended/deactivated login (`403`), duplicate email/locality/payout `409` handling, editable-state doc upload guard, post-commit `DeferredJob` dispatch enqueueing, removed unused `src/` stub, wired GitHub Actions CI + `ruff`, `mypy`, `bandit`, `pip-audit`, `pytest-cov`. | 31 passed |
+| **Patch 11** | `a7b8c9d0e1f2` | Required attribution before undeliverable dispute refunds + per-target refund caps across all refund paths, meal-slot taxonomy/clock validation, legacy upfront subscription ledger reversal & verified FSSAI doc sync migration, configurable `max_subscription_pause_days` + `paused_at` + `expire_paused_subscriptions` auto-cancel, ordinary paid no-refund `force-cancel` kitchen credit, `prepare`/`ready` active+FSSAI guards + pre-pickup auto-cancel on kitchen suspension, `is_open` guard on manual dispatch, `1/N` dispute reversal ratio, isolated `total_refund_reversals`. | **35 passed** |

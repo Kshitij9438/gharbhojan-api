@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.domain.geo import validate_meal_slots
 from app.models.operations import (
     FulfilmentStatus,
     LedgerEntryType,
@@ -17,6 +18,7 @@ from app.models.operations import (
 from app.models.orders import PaymentMethod, PaymentStatus
 
 VALID_WEEKDAYS = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+
 
 class ORMBase(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -49,7 +51,7 @@ class SubscriptionPlanCreate(BaseModel):
         if invalid_days:
             raise ValueError(f"Invalid eligible_days: {invalid_days}. Use Mon..Sun")
         self.eligible_days = list(dict.fromkeys(self.eligible_days))
-        self.slots = list(dict.fromkeys(self.slots))
+        self.slots = validate_meal_slots(self.slots)
         return self
 
 
@@ -89,7 +91,6 @@ class FulfilmentOut(ORMBase):
     payment_deadline_at: datetime | None = None
 
 
-
 class CustomerSubscriptionOut(ORMBase):
     id: uuid.UUID
     kitchen_id: uuid.UUID
@@ -102,6 +103,7 @@ class CustomerSubscriptionOut(ORMBase):
     start_date: date
     status: SubscriptionStatus
     payment_deadline_at: datetime | None = None
+    paused_at: datetime | None = None
     remaining_meals: int
     served_meals: int
     skipped_meals: int
@@ -110,6 +112,7 @@ class CustomerSubscriptionOut(ORMBase):
     fulfilments: list[FulfilmentOut]
     missed_meals: int = 0
     is_veg_snapshot: bool = True
+
 
 # --- Reviews ---
 class ReviewCreateRequest(BaseModel):
@@ -196,9 +199,8 @@ class KitchenEarningsSummaryOut(BaseModel):
     pending_payable_balance: Decimal
     settled_payout_total: Decimal
     entries: list[LedgerEntryOut]
-    completed_order_count: int = 0 
+    completed_order_count: int = 0
     total_refund_reversals: Decimal = Decimal("0.00")
-
 
 
 class FulfilmentPaymentRequest(BaseModel):
@@ -209,8 +211,9 @@ class FulfilmentPaymentResponse(BaseModel):
     fulfilment: FulfilmentOut
     provider_reference: str | None = None
 
+
 class KitchenFulfilmentItemOut(BaseModel):
-    """Bug 4 & INT-004: Kitchen view of scheduled subscription meals (delivery address redacted to area)."""
+    """INT-004: Kitchen view of scheduled subscription meals (delivery address redacted to area)."""
 
     fulfilment_id: uuid.UUID
     subscription_id: uuid.UUID
@@ -225,4 +228,3 @@ class KitchenFulfilmentItemOut(BaseModel):
     payment_status: PaymentStatus
     order_id: uuid.UUID | None
     can_dispatch: bool
-
