@@ -1,0 +1,65 @@
+# API_CONTRACT_SUMMARY.md — Verified `/api/v1` Endpoints, RBAC & Security Contracts
+
+> **Mount Prefix:** All versioned routes mount under `/api/v1` in `app/main.py` (`GET /health` sits at root).  
+> **Auth Header:** `Authorization: Bearer <HS256 JWT>` (re-verifies `User.status == ACTIVE` on every request).
+
+---
+
+## 1. Endpoint & Role-Access Matrix
+
+| Prefix | Endpoint | Allowed Roles | Key Contract Notes |
+| :--- | :--- | :--- | :--- |
+| `/` | `GET /health` | Public | Returns `{"status": "ok", "postgres": true, "redis": true}` or `503`. |
+| `/auth` | `POST /register`, `POST /login` | Public | Self-register restricted to `customer` and `kitchen` (`403` for staff/delivery). |
+| `/auth` | `GET /me`, `PATCH /me` | Any authenticated | `PATCH /me` rejects explicit `null` on non-nullable fields (`422`). |
+| `/auth` | `POST`/`GET`/`PATCH`/`DELETE /addresses` | `customer` | Full customer address CRUD scoped to `user.id`. |
+| `/customer` | `GET /kitchens`, `GET /kitchens/{id}` | Public / `customer` | Haversine radius filter, FSSAI filter, IST capacity hiding, penalty demotion. |
+| `/kitchen` | `POST /application`, `POST /application/documents`, `POST /application/submit` | `kitchen` | Checks coordinates inside locality radius; requires `valid_until` on `fssai_licence`. |
+| `/kitchen` | `GET /me`, `PATCH /profile`, `PATCH /ops` | `kitchen` | `PATCH /ops` requires approved & active kitchen; fail-closed hours/days validation. |
+| `/kitchen` | `POST /menu`, `PATCH /menu/{id}`, `PATCH /menu/{id}/availability`, `DELETE /menu/{id}` | `kitchen` | Soft-deactivates (`is_active=false`) to preserve order snapshots; rejects `null` on required fields. |
+| `/orders` | `POST /quote`, `POST ""`, `POST /{id}/cancel`, `POST /{id}/payment/select` | `customer` | Quote previews exact fees & COD eligibility; `POST ""` creates `waiting_acceptance`. |
+| `/orders` | `GET ""`, `GET /{id}`, `GET /{id}/refunds` | Role-scoped | `INT-004` redaction applied; `support` reads write `audit_logs`. |
+| `/orders` | `POST /{id}/kitchen/{accept,reject,prepare,delay,ready,cancel}` | `kitchen` | `accept` rejects inactive/suspended or FSSAI-expired kitchens (`403`). |
+| `/webhooks` | `POST /upi` | Gateway (HMAC) | Requires `X-Webhook-Signature` (`sha256=<hex>` or `<hex>`); idempotent & amount-checked. |
+| `/delivery` | `GET /me`, `GET /active`, `PATCH /availability` | `delivery` | Going online triggers waiting-order dispatch. |
+| `/delivery` | `GET /offers`, `POST /offers/{id}/{accept,reject}` | `delivery` | `accept` enforces single active delivery via DB partial unique index (`409` on conflict). |
+| `/delivery` | `POST /orders/{id}/{pickup,complete,undeliverable}` | `delivery` | `complete` posts idempotent earned ledger credit; `undeliverable` escalates to operations. |
+| `/subscriptions` | `POST /plans`, `GET /kitchen/fulfilments`, `POST /fulfilments/{id}/dispatch` | `kitchen` | Plans validated against kitchen `meal_slots` & `operating_days`; dispatch restricted to today IST. |
+| `/subscriptions` | `GET /plans` | Public | Filters out inactive or FSSAI-expired kitchens. |
+| `/subscriptions` | `POST ""`, `GET /mine`, `POST /{id}/payment/retry`, `POST /{id}/fulfilments/{fid}/pay`, `GET /{id}/refunds`, `POST /{id}/{pause-toggle,skip-next,cancel}` | `customer` | Capacity counts `active` + `pending_payment` + `paused`; skip refunds immediately; resume extends elapsed paused days. |
+| `/ledger` | `GET /kitchen/me` | `kitchen` | Returns `completed_order_count`, gross sales, commission, adjustments, refund reversals, platform fees, pending & settled totals. |
+| `/ledger` | `POST /admin/{platform-fee,adjustment,settle-payout}` | `admin` | All actions audited; settlement requires positive net pending balance. |
+| `/operations` | `POST /orders/{id}/{attribute-undeliverable,dispute-refund,force-cancel}`, `GET /kitchens/{id}/incidents` | `support`, `admin` | `force-cancel` returns `409` on `undeliverable`; `dispute-refund` supports optional kitchen debit. |
+| `/operations` | `POST /orders/{id}/manual-assign-partner` | `admin` | Requires active, online, idle delivery partner and order in `ready_for_pickup`. |
+| `/admin` | `GET /dashboard`, `GET`/`PATCH /config`, `POST`/`PATCH`/`GET /localities` | `admin` (read subset: `support`/`kitchen`/`customer`) | `PATCH /config` enforces `kitchen_incident_suspend_limit > kitchen_incident_warn_limit`. |
+| `/admin` | `POST`/`GET /users`, `PATCH /users/{id}/status` | `admin` | Provisioning restricted to `delivery`/`support`/`admin`; suspension cascades to kitchen or active rider runs. |
+| `/admin` | `GET /kitchen-applications`, `GET /kitchen-applications/{id}/documents`, `POST /documents/{id}/review`, `POST /kitchen-applications/{id}/decision`, `GET /kitchens/compliance-review`, `PATCH /kitchens/{id}/fssai`, `POST /kitchens/{id}/suspend`, `GET /audit-logs` | `admin` | Queue redacts `file_key` & `document_number`; `/documents` endpoint audits every view; `decision=approved` overwrites `fssai_valid_until`. |
+| `/reviews`, `/support` | Customer reviews, support tickets, public/internal notes, case search | Role-scoped | Reviews require `delivered` order (no kitchen replies); internal notes visible to `support`/`admin` only. |
+| `/notifications` | Device token CRUD, inbox list, mark-read, mark-all-read | Any authenticated | Transactional alerts bypass non-transactional opt-out preferences. |
+
+---
+
+## 2. Privacy Redaction Contracts
+
+### Doorstep Address Redaction (`INT-004`)
+- **Full `delivery_address_snapshot` (`label`, `line1`, `landmark`, `area`, `city`, `pincode`, `lat`, `lng`) is returned ONLY to:**
+  - The owning `customer`
+  - `admin` and `support` (with audit log for `support`)
+  - The assigned `delivery` partner **strictly while** `order.status` is `partner_assigned` or `picked_up`
+- **Redacted `{area, city, pincode}` ONLY is returned to:**
+  - `kitchen` (on all order and subscription fulfilment endpoints)
+  - `delivery` partner when viewing pending/retried offers **and** after delivery completes (`delivered`, `undeliverable`, `cancelled`)
+
+### Verification Document Redaction (`FR-012`)
+- `GET /api/v1/admin/kitchen-applications` returns `VerificationDocSummaryOut` (omits `file_key` and `document_number`).
+- `GET /api/v1/admin/kitchen-applications/{application_id}/documents` is the sole admin endpoint returning `VerificationDocOut` and writes `audit_logs(action="verification_documents.viewed")` on every access.
+
+---
+
+## 3. UPI Webhook Security Contract (`POST /api/v1/webhooks/upi`)
+
+1. **Signature Verification:** Compute `HMAC-SHA256(UPI_WEBHOOK_SECRET, raw_request_bytes)` as lowercase hex and compare with `X-Webhook-Signature` (optional `sha256=` prefix stripped) using `hmac.compare_digest`. Mismatch → `401`.
+2. **Schema & Reference Lookup:** Parse `UpiWebhookPayload` (`provider_reference`, `status` in `{"succeeded", "failed"}`, `amount: Decimal`); lock `Payment` row with `FOR UPDATE`. Unknown ref → `404`.
+3. **Idempotency:** Already `paid` (or already `failed` on a `failed` callback) → `200 {"status": "already_processed"}`.
+4. **Amount Integrity:** Quantize both expected and received amounts to `0.01` (`ROUND_HALF_UP`). Mismatch → records `audit_logs(action="payment.amount_mismatch")` and returns `422`.
+5. **Late / Conflicting Payment Protection:** If a `succeeded` callback arrives after window expiry or after the order/subscription/fulfilment left its payable state, record payment `paid`, auto-create an idempotent `Refund`, commit, and enqueue `process_refund`.
