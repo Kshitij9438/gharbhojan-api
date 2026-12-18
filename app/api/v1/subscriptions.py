@@ -1,7 +1,7 @@
-import secrets
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
@@ -21,6 +21,7 @@ from app.domain.subscriptions import (
     remaining_refundable_amount,
     remaining_target_refundable_amount,
 )
+from app.integrations import ProviderError, get_payment_provider
 from app.models import (
     CustomerAddress,
     CustomerSubscription,
@@ -62,6 +63,7 @@ def _serialize_sub(
     sub: CustomerSubscription,
     *,
     payment_reference: str | None = None,
+    checkout_payload: dict[str, Any] | None = None,
     refund_initiated: bool = False,
 ) -> CustomerSubscriptionOut:
     remaining = sum(
@@ -89,6 +91,7 @@ def _serialize_sub(
         skipped_meals=skipped,
         missed_meals=missed,
         payment_reference=payment_reference,
+        checkout_payload=checkout_payload,
         refund_initiated=refund_initiated,
         fulfilments=[FulfilmentOut.model_validate(f) for f in sub.fulfilments],
     )
@@ -363,8 +366,21 @@ async def subscribe_to_plan(
     await db.flush()
 
     payment_ref: str | None = None
+    checkout_payload: dict[str, Any] | None = None
     if is_full_plan:
-        payment_ref = f"UPI_SUB_{secrets.token_hex(6).upper()}"
+        try:
+            intent = await get_payment_provider().create_upi_intent(
+                reference_prefix="UPI_SUB",
+                amount=plan.price,
+                receipt_id=str(sub.id)[:24],
+                notes={"subscription_id": str(sub.id), "plan_id": str(plan.id)},
+            )
+        except ProviderError as exc:
+            await db.rollback()
+            raise HTTPException(status_code=502, detail=f"Payment gateway unavailable: {exc.message}") from exc
+
+        payment_ref = intent.provider_reference
+        checkout_payload = intent.checkout_payload
         db.add(
             Payment(
                 subscription_id=sub.id,
@@ -385,7 +401,7 @@ async def subscribe_to_plan(
         )
 
     loaded = await _load_sub(db, sub.id, customer.id)
-    return _serialize_sub(loaded, payment_reference=payment_ref)
+    return _serialize_sub(loaded, payment_reference=payment_ref, checkout_payload=checkout_payload)
 
 
 @router.post("/{sub_id}/payment/retry", response_model=CustomerSubscriptionOut)
@@ -426,18 +442,32 @@ async def retry_subscription_payment(
     for p in prior_pending:
         p.status = PaymentStatus.EXPIRED
 
-    new_ref = f"UPI_SUB_{secrets.token_hex(6).upper()}"
+    try:
+        intent = await get_payment_provider().create_upi_intent(
+            reference_prefix="UPI_SUB",
+            amount=sub.price_snapshot,
+            receipt_id=str(sub.id)[:24],
+            notes={"subscription_id": str(sub.id), "retry": "true"},
+        )
+    except ProviderError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=502, detail=f"Payment gateway unavailable: {exc.message}") from exc
+
     db.add(
         Payment(
             subscription_id=sub.id,
             method=PaymentMethod.UPI,
             amount=sub.price_snapshot,
             status=PaymentStatus.PENDING,
-            provider_reference=new_ref,
+            provider_reference=intent.provider_reference,
         )
     )
     await db.commit()
-    return _serialize_sub(await _load_sub(db, sub.id, customer.id), payment_reference=new_ref)
+    return _serialize_sub(
+        await _load_sub(db, sub.id, customer.id),
+        payment_reference=intent.provider_reference,
+        checkout_payload=intent.checkout_payload,
+    )
 
 
 @router.get("/mine", response_model=list[CustomerSubscriptionOut])
@@ -520,6 +550,7 @@ async def pay_per_meal_fulfilment(
     now = datetime.now(UTC)
     cfg = await get_or_create_platform_config(db)
     provider_ref: str | None = None
+    checkout_payload: dict[str, Any] | None = None
 
     if body.method == PaymentMethod.COD:
         if sub.per_meal_price_snapshot > cfg.max_cod_amount:
@@ -576,7 +607,19 @@ async def pay_per_meal_fulfilment(
         for p in prior_upi:
             p.status = PaymentStatus.EXPIRED
 
-        provider_ref = f"UPI_MEAL_{secrets.token_hex(6).upper()}"
+        try:
+            intent = await get_payment_provider().create_upi_intent(
+                reference_prefix="UPI_MEAL",
+                amount=sub.per_meal_price_snapshot,
+                receipt_id=str(fulfilment.id)[:24],
+                notes={"subscription_id": str(sub.id), "fulfilment_id": str(fulfilment.id)},
+            )
+        except ProviderError as exc:
+            await db.rollback()
+            raise HTTPException(status_code=502, detail=f"Payment gateway unavailable: {exc.message}") from exc
+
+        provider_ref = intent.provider_reference
+        checkout_payload = intent.checkout_payload
         fulfilment.payment_method = PaymentMethod.UPI
         fulfilment.payment_status = PaymentStatus.PENDING
         fulfilment.payment_deadline_at = now + timedelta(seconds=cfg.upi_payment_seconds)
@@ -601,6 +644,7 @@ async def pay_per_meal_fulfilment(
     return FulfilmentPaymentResponse(
         fulfilment=FulfilmentOut.model_validate(fulfilment),
         provider_reference=provider_ref,
+        checkout_payload=checkout_payload,
     )
 
 
@@ -745,7 +789,7 @@ async def pause_or_resume_subscription(
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
-    """OQ-003 & Bug 4: Pausing requires >=1 undispatched upcoming meal; resuming enforces max pause duration & extends elapsed meals."""
+    """OQ-003: Pausing requires >=1 undispatched upcoming meal; resuming enforces max pause duration & extends elapsed meals."""
     sub = (
         await db.execute(
             select(CustomerSubscription)

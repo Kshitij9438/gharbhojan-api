@@ -1,6 +1,7 @@
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -44,12 +45,15 @@ class UpiWebhookPayload(BaseModel):
     status: str = Field(pattern="^(succeeded|failed)$")
     amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
 
+
 class OrderItemOut(ORMBase):
     id: uuid.UUID
     item_name: str
     unit_price: Decimal
     quantity: int
     is_veg: bool
+
+
 class OrderQuoteItemOut(BaseModel):
     menu_item_id: uuid.UUID
     item_name: str
@@ -70,9 +74,12 @@ class OrderQuoteOut(BaseModel):
     delivery_fee: Decimal
     total_amount: Decimal
     estimated_prep_mins: int
+    estimated_travel_mins: int | None = None
+    routing_provider: str | None = None
     cod_eligible: bool
     cod_ineligible_reason: str | None = None
     items: list[OrderQuoteItemOut]
+
 
 class OrderEventOut(ORMBase):
     status: OrderStatus
@@ -112,6 +119,8 @@ class OrderOut(ORMBase):
 class PaymentSelectResponse(BaseModel):
     order: OrderOut
     provider_reference: str | None = None
+    checkout_payload: dict[str, Any] | None = None
+
 
 class RefundOut(ORMBase):
     id: uuid.UUID

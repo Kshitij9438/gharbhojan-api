@@ -1,4 +1,3 @@
-import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -35,7 +34,9 @@ from app.domain.subscriptions import (
     remaining_refundable_amount,
     remaining_target_refundable_amount,
 )
+from app.integrations import ProviderError, get_payment_provider, get_push_provider
 from app.models import (
+    AccountStatus,
     CustomerSubscription,
     DeliveryOffer,
     DeliveryOfferStatus,
@@ -57,14 +58,22 @@ from app.models import (
     SubscriptionFulfilment,
     SubscriptionPaymentOption,
     SubscriptionStatus,
+    User,
     UserDeviceToken,
+    UserRole,
 )
 
 MAX_OUTBOX_ATTEMPTS = 5
+BACKOFF_SCHEDULE_SECONDS = (30, 120, 600, 1800)
+
+
+def _backoff_seconds(attempt_count: int) -> int:
+    idx = max(0, min(attempt_count - 1, len(BACKOFF_SCHEDULE_SECONDS) - 1))
+    return BACKOFF_SCHEDULE_SECONDS[idx]
 
 
 async def deliver_push_notification(ctx, notification_id: str) -> str:
-    """FR-090 & FR-093: Deliver push to active user device tokens and track attempt count / status."""
+    """FR-090 & FR-093: Deliver push via PushProvider, deactivate dead tokens, and schedule backoff on transient errors."""
     now = datetime.now(UTC)
     async with AsyncSessionLocal() as db:
         notif = (
@@ -92,20 +101,61 @@ async def deliver_push_notification(ctx, notification_id: str) -> str:
             await db.commit()
             return "failed_no_device"
 
-        if all(t.token.startswith("INVALID_") for t in tokens):
+        data_payload: dict[str, str] = {"notification_id": str(notif.id), "category": notif.category.value}
+        if notif.entity_type:
+            data_payload["entity_type"] = notif.entity_type
+        if notif.entity_id:
+            data_payload["entity_id"] = notif.entity_id
+
+        try:
+            result = await get_push_provider().send(
+                tokens=[t.token for t in tokens],
+                title=notif.title,
+                body=notif.body,
+                data=data_payload,
+            )
+        except ProviderError as exc:
+            if exc.retryable and notif.attempt_count < MAX_OUTBOX_ATTEMPTS:
+                notif.delivery_status = NotificationDeliveryStatus.QUEUED
+                notif.failure_reason = exc.message
+                notif.next_retry_at = now + timedelta(seconds=_backoff_seconds(notif.attempt_count))
+                await db.commit()
+                return "retry_scheduled"
             notif.delivery_status = NotificationDeliveryStatus.FAILED
-            notif.failure_reason = "Push provider rejected device token"
+            notif.failure_reason = exc.message
             notif.next_retry_at = None
             await db.commit()
-            return "failed_invalid_token"
+            return "failed"
 
-        notif.delivery_status = NotificationDeliveryStatus.SENT
-        notif.provider_reference = f"PUSH_DEV_{secrets.token_hex(6).upper()}"
-        notif.failure_reason = None
+        if result.invalid_tokens:
+            invalid_set = set(result.invalid_tokens)
+            for token_row in tokens:
+                if token_row.token in invalid_set:
+                    token_row.is_active = False
+
+        if result.delivered_tokens:
+            notif.delivery_status = NotificationDeliveryStatus.SENT
+            notif.provider_reference = result.provider_reference
+            notif.failure_reason = None
+            notif.next_retry_at = None
+            notif.push_delivered_at = now
+            await db.commit()
+            return "delivered"
+
+        if result.retryable_errors and notif.attempt_count < MAX_OUTBOX_ATTEMPTS:
+            notif.delivery_status = NotificationDeliveryStatus.QUEUED
+            notif.failure_reason = "; ".join(result.retryable_errors)
+            notif.next_retry_at = now + timedelta(seconds=_backoff_seconds(notif.attempt_count))
+            await db.commit()
+            return "retry_scheduled"
+
+        notif.delivery_status = NotificationDeliveryStatus.FAILED
+        notif.failure_reason = "; ".join(
+            result.permanent_errors or result.retryable_errors or ["Push provider rejected device token"]
+        )
         notif.next_retry_at = None
-        notif.push_delivered_at = now
         await db.commit()
-        return "delivered"
+        return "failed_invalid_token" if result.invalid_tokens else "failed"
 
 
 async def expire_unaccepted_order(ctx, order_id: str) -> str:
@@ -388,9 +438,9 @@ async def expire_delivery_offer(ctx, offer_id: str) -> str:
 
 
 async def process_refund(ctx, refund_id: str) -> str:
-    """FR-048, FR-070, FR-072: Execute refund via provider adapter, track attempts & notify customer."""
+    """FR-048, FR-070, FR-072: Execute refund via PaymentProvider with exponential backoff & admin failure alerts."""
     now = datetime.now(UTC)
-    notif_id: str | None = None
+    notif_ids: list[str] = []
     async with AsyncSessionLocal() as db:
         refund = (
             await db.execute(
@@ -400,11 +450,63 @@ async def process_refund(ctx, refund_id: str) -> str:
         if not refund or refund.status != RefundStatus.INITIATED:
             return "noop"
 
+        provider_payment_ref = ""
+        if refund.payment_id is not None:
+            pay = (
+                await db.execute(select(Payment).where(Payment.id == refund.payment_id))
+            ).scalar_one_or_none()
+            if pay and pay.provider_reference:
+                provider_payment_ref = pay.provider_reference
+        if not provider_payment_ref:
+            provider_payment_ref = f"PAYMENT_{refund.payment_id or refund.id}"
+
         refund.attempt_count += 1
-        refund.provider_refund_ref = f"RFND_DEV_{secrets.token_hex(6).upper()}"
+        try:
+            res = await get_payment_provider().create_refund(
+                provider_payment_ref=provider_payment_ref,
+                amount=refund.amount,
+                reason=refund.reason,
+                idempotency_key=f"refund:{refund.id}",
+            )
+        except ProviderError as exc:
+            if exc.retryable and refund.attempt_count < MAX_OUTBOX_ATTEMPTS:
+                refund.failure_detail = exc.message
+                refund.next_retry_at = now + timedelta(seconds=_backoff_seconds(refund.attempt_count))
+                await db.commit()
+                return "retry_scheduled"
+
+            refund.status = RefundStatus.FAILED
+            refund.failure_detail = exc.message
+            refund.next_retry_at = None
+            admin_ids = (
+                await db.execute(
+                    select(User.id).where(User.role == UserRole.ADMIN, User.status == AccountStatus.ACTIVE)
+                )
+            ).scalars().all()
+            for admin_id in admin_ids:
+                alert = await create_notification(
+                    db,
+                    user_id=admin_id,
+                    category=NotificationCategory.REFUND,
+                    title=f"Refund failed (₹{refund.amount})",
+                    body=f"Refund {refund.id} failed after {refund.attempt_count} attempt(s): {exc.message}",
+                    entity_type="refund_failed",
+                    entity_id=str(refund.id),
+                    is_transactional=True,
+                )
+                if alert.push_eligible:
+                    notif_ids.append(str(alert.id))
+            await db.commit()
+            if ctx.get("redis"):
+                for nid in notif_ids:
+                    await ctx["redis"].enqueue_job("deliver_push_notification", nid)
+            return "failed"
+
+        refund.provider_refund_ref = res.provider_refund_ref
         refund.status = RefundStatus.COMPLETED
         refund.processed_at = now
         refund.next_retry_at = None
+        refund.failure_detail = None
 
         customer_id: uuid.UUID | None = None
         if refund.order_id is not None:
@@ -463,12 +565,13 @@ async def process_refund(ctx, refund_id: str) -> str:
                 is_transactional=True,
             )
             if notif.push_eligible:
-                notif_id = str(notif.id)
+                notif_ids.append(str(notif.id))
 
         await db.commit()
 
-    if notif_id and ctx.get("redis"):
-        await ctx["redis"].enqueue_job("deliver_push_notification", notif_id)
+    if ctx.get("redis"):
+        for nid in notif_ids:
+            await ctx["redis"].enqueue_job("deliver_push_notification", nid)
     return "completed"
 
 
@@ -718,7 +821,7 @@ async def resolve_missed_fulfilments(ctx) -> int:
 
 
 async def expire_paused_subscriptions(ctx, *, now_utc: datetime | None = None) -> int:
-    """Bug 4: Auto-cancel subscriptions paused beyond max_subscription_pause_days, releasing capacity & refunding."""
+    """Auto-cancel subscriptions paused beyond max_subscription_pause_days, releasing capacity & refunding."""
     now = now_utc or datetime.now(UTC)
     expired_count = 0
     refund_ids: list[str] = []

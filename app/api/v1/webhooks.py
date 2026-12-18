@@ -1,17 +1,14 @@
-import hashlib
-import hmac
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit
-from app.core.config import settings
 from app.core.database import get_db
 from app.domain.notifications import create_notification, enqueue_push_deliveries
+from app.integrations import WebhookAuthError, WebhookPayloadError, get_payment_provider
 from app.models import (
     CustomerSubscription,
     FulfilmentStatus,
@@ -27,39 +24,35 @@ from app.models import (
     SubscriptionFulfilment,
     SubscriptionStatus,
 )
-from app.schemas.slice2 import UpiWebhookPayload
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
-
-
-def _verify_hmac_signature(raw_body: bytes, signature_header: str) -> None:
-    expected = hmac.new(
-        settings.upi_webhook_secret.encode("utf-8"),
-        raw_body,
-        hashlib.sha256,
-    ).hexdigest()
-    provided = signature_header.removeprefix("sha256=").strip()
-    if not hmac.compare_digest(expected, provided):
-        raise HTTPException(status_code=401, detail="Invalid webhook HMAC signature")
 
 
 @router.post("/upi")
 async def upi_payment_webhook(
     request: Request,
-    x_webhook_signature: str = Header(..., alias="X-Webhook-Signature"),
+    x_webhook_signature: str | None = Header(default=None, alias="X-Webhook-Signature"),
+    x_razorpay_signature: str | None = Header(default=None, alias="X-Razorpay-Signature"),
     db: AsyncSession = Depends(get_db),
 ):
-    raw_body = await request.body()
-    _verify_hmac_signature(raw_body, x_webhook_signature)
+    signature = x_webhook_signature or x_razorpay_signature
+    if not signature:
+        raise HTTPException(status_code=401, detail="Missing webhook HMAC signature header")
 
+    raw_body = await request.body()
     try:
-        body = UpiWebhookPayload.model_validate_json(raw_body)
-    except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        event = get_payment_provider().verify_and_parse_webhook(
+            raw_body=raw_body,
+            signature_header=signature,
+        )
+    except WebhookAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except WebhookPayloadError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     payment = (
         await db.execute(
-            select(Payment).where(Payment.provider_reference == body.provider_reference).with_for_update()
+            select(Payment).where(Payment.provider_reference == event.provider_reference).with_for_update()
         )
     ).scalar_one_or_none()
     if not payment:
@@ -68,12 +61,12 @@ async def upi_payment_webhook(
     # Idempotency guard (FR-049, NFR-008)
     if payment.status == PaymentStatus.PAID:
         return {"status": "already_processed", "payment_status": payment.status.value}
-    if payment.status == PaymentStatus.FAILED and body.status == "failed":
+    if payment.status == PaymentStatus.FAILED and event.status == "failed":
         return {"status": "already_processed", "payment_status": payment.status.value}
 
     # Verify gateway-reported amount matches expected payment amount
     expected_amt = payment.amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    received_amt = body.amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    received_amt = event.amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     if received_amt != expected_amt:
         record_audit(
             db,
@@ -82,7 +75,7 @@ async def upi_payment_webhook(
             target_type="payment",
             target_id=str(payment.id),
             reason=f"Expected {expected_amt}, received {received_amt}",
-            details={"provider_reference": body.provider_reference},
+            details={"provider_reference": event.provider_reference},
         )
         await db.commit()
         raise HTTPException(status_code=422, detail="Payment amount mismatch")
@@ -97,7 +90,7 @@ async def upi_payment_webhook(
             await db.execute(select(Order).where(Order.id == payment.order_id).with_for_update())
         ).scalar_one()
 
-        if body.status == "succeeded":
+        if event.status == "succeeded":
             window_expired = bool(
                 order.status == OrderStatus.PAYMENT_PENDING
                 and order.payment_deadline_at is not None
@@ -229,7 +222,7 @@ async def upi_payment_webhook(
             )
         ).scalar_one()
 
-        if body.status == "succeeded":
+        if event.status == "succeeded":
             sub_window_expired = bool(
                 sub.status == SubscriptionStatus.PENDING_PAYMENT
                 and sub.payment_deadline_at is not None
@@ -336,7 +329,7 @@ async def upi_payment_webhook(
             )
         ).scalar_one()
 
-        if body.status == "succeeded":
+        if event.status == "succeeded":
             meal_window_expired = bool(
                 fulfilment.payment_status == PaymentStatus.PENDING
                 and fulfilment.payment_deadline_at is not None

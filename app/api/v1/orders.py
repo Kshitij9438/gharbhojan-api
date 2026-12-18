@@ -2,6 +2,7 @@ import secrets
 import uuid
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, select
@@ -46,6 +47,7 @@ from app.domain.subscriptions import (
     remaining_refundable_amount,
     remaining_target_refundable_amount,
 )
+from app.integrations import ProviderError, get_payment_provider, get_routing_provider
 from app.models import (
     CustomerAddress,
     DeliveryAssignment,
@@ -137,7 +139,7 @@ async def _assert_kitchen_owns_order(db: AsyncSession, owner: User, order: Order
 
 
 def _assert_kitchen_active_and_compliant(kitchen: Kitchen, action: str) -> None:
-    """FR-010, FR-011, NFR-018, Bug 6: Suspended or FSSAI-lapsed kitchens cannot accept, prepare, or dispatch."""
+    """FR-010, FR-011, NFR-018: Suspended or FSSAI-lapsed kitchens cannot accept, prepare, or dispatch."""
     if kitchen.application_status != KitchenApplicationStatus.APPROVED or not kitchen.is_active:
         raise HTTPException(status_code=403, detail=f"Suspended or inactive kitchen cannot {action}")
     if not is_fssai_valid(kitchen.fssai_valid_until):
@@ -153,7 +155,7 @@ async def quote_order(
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-030, FR-033, FR-095: Preview exact item totals, distance delivery fee & COD eligibility before checkout."""
+    """FR-030, FR-033, FR-095: Preview exact item totals, routed delivery fee & COD eligibility before checkout."""
     today_ist = ist_today()
     if body.order_type == OrderType.IMMEDIATE:
         service_date = today_ist
@@ -219,8 +221,10 @@ async def quote_order(
                 detail=f"Requested slot time '{body.scheduled_slot}' is outside kitchen operating hours ({kitchen.operating_hours})",
             )
 
-    dist = haversine_km(float(addr.latitude), float(addr.longitude), float(kitchen.latitude), float(kitchen.longitude))
-    if dist > float(locality.service_radius_km):
+    straight_dist = haversine_km(
+        float(addr.latitude), float(addr.longitude), float(kitchen.latitude), float(kitchen.longitude)
+    )
+    if straight_dist > float(locality.service_radius_km):
         raise HTTPException(status_code=400, detail="Delivery address is outside this kitchen's serviceable area")
 
     day_count = (
@@ -281,7 +285,13 @@ async def quote_order(
         )
 
     cfg = await get_or_create_platform_config(db)
-    dist_dec = Decimal(str(dist)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    route = await get_routing_provider().compute_route(
+        origin_lat=float(kitchen.latitude),
+        origin_lng=float(kitchen.longitude),
+        dest_lat=float(addr.latitude),
+        dest_lng=float(addr.longitude),
+    )
+    dist_dec = route.distance_km
     delivery_fee = (locality.base_delivery_fee + (dist_dec * locality.per_km_delivery_fee)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
@@ -315,6 +325,8 @@ async def quote_order(
         delivery_fee=delivery_fee,
         total_amount=total_amount,
         estimated_prep_mins=max_prep,
+        estimated_travel_mins=route.duration_mins,
+        routing_provider=route.provider,
         cod_eligible=cod_eligible,
         cod_ineligible_reason=cod_reason,
         items=quote_items,
@@ -353,7 +365,30 @@ async def place_order(
     if not addr or addr.latitude is None or addr.longitude is None:
         raise HTTPException(status_code=400, detail="Valid delivery address with coordinates is required")
 
-    # 2. Lock Kitchen row for serialized daily capacity enforcement & validate eligibility
+    # 2. Pre-read kitchen coordinates & compute external route BEFORE acquiring Kitchen row lock
+    coord_row = (
+        await db.execute(
+            select(Kitchen.latitude, Kitchen.longitude, Locality.service_radius_km)
+            .join(Locality, Kitchen.locality_id == Locality.id)
+            .where(Kitchen.id == body.kitchen_id)
+        )
+    ).first()
+    if not coord_row:
+        raise HTTPException(status_code=404, detail="Kitchen not found")
+    k_lat, k_lng, service_radius_km = coord_row
+
+    straight_dist = haversine_km(float(addr.latitude), float(addr.longitude), float(k_lat), float(k_lng))
+    if straight_dist > float(service_radius_km):
+        raise HTTPException(status_code=400, detail="Delivery address is outside this kitchen's serviceable area")
+
+    route = await get_routing_provider().compute_route(
+        origin_lat=float(k_lat),
+        origin_lng=float(k_lng),
+        dest_lat=float(addr.latitude),
+        dest_lng=float(addr.longitude),
+    )
+
+    # 3. Lock Kitchen row for serialized daily capacity enforcement & validate eligibility
     row = (
         await db.execute(
             select(Kitchen, Locality)
@@ -400,11 +435,7 @@ async def place_order(
                 detail=f"Requested slot time '{body.scheduled_slot}' is outside kitchen operating hours ({kitchen.operating_hours})",
             )
 
-    dist = haversine_km(float(addr.latitude), float(addr.longitude), float(kitchen.latitude), float(kitchen.longitude))
-    if dist > float(locality.service_radius_km):
-        raise HTTPException(status_code=400, detail="Delivery address is outside this kitchen's serviceable area")
-
-    # 3. Check IST service_date daily capacity under kitchen row lock (FR-017)
+    # 4. Check IST service_date daily capacity under kitchen row lock (FR-017)
     now = utcnow()
     day_count = (
         await db.execute(
@@ -421,7 +452,7 @@ async def place_order(
             detail=f"Kitchen has reached its daily order capacity for {service_date.isoformat()}",
         )
 
-    # 4. Validate single-kitchen items, availability, order-type & slot publication (FR-018, FR-019, FR-029)
+    # 5. Validate single-kitchen items, availability, order-type & slot publication (FR-018, FR-019, FR-029)
     requested_ids = {item.menu_item_id for item in body.items}
     menu_rows = (
         await db.execute(
@@ -463,7 +494,7 @@ async def place_order(
         )
 
     cfg = await get_or_create_platform_config(db)
-    dist_dec = Decimal(str(dist)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    dist_dec = route.distance_km
     delivery_fee = (locality.base_delivery_fee + (dist_dec * locality.per_km_delivery_fee)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
@@ -602,7 +633,6 @@ async def get_order(
     if user.role == UserRole.KITCHEN:
         await _assert_kitchen_owns_order(db, user, order)
     if user.role == UserRole.DELIVERY:
-        # Use .scalars().first() because retried offers create multiple rows for (order_id, partner_id)
         has_assignment = (
             await db.execute(
                 select(DeliveryAssignment.id).where(
@@ -891,6 +921,7 @@ async def select_payment_method(
 
     cfg = await get_or_create_platform_config(db)
     provider_ref: str | None = None
+    checkout_payload: dict[str, Any] | None = None
     notifs: list[Notification] = []
 
     if body.method == PaymentMethod.COD:
@@ -949,7 +980,18 @@ async def select_payment_method(
             )
         )
     else:
-        provider_ref = f"UPI_DEV_{secrets.token_hex(6).upper()}"
+        try:
+            intent = await get_payment_provider().create_upi_intent(
+                reference_prefix="UPI_DEV",
+                amount=order.total_amount,
+                receipt_id=order.order_code,
+                notes={"order_id": str(order.id), "order_code": order.order_code},
+            )
+        except ProviderError as exc:
+            raise HTTPException(status_code=502, detail=f"Payment gateway unavailable: {exc.message}") from exc
+
+        provider_ref = intent.provider_reference
+        checkout_payload = intent.checkout_payload
         order.payment_method = PaymentMethod.UPI
         order.payment_status = PaymentStatus.PENDING
         db.add(
@@ -976,6 +1018,7 @@ async def select_payment_method(
     return PaymentSelectResponse(
         order=_serialize_order(await _load_order_full(db, order.id), customer.role),
         provider_reference=provider_ref,
+        checkout_payload=checkout_payload,
     )
 
 
