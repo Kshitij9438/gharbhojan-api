@@ -4,6 +4,7 @@ import json
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 import httpx
 import pytest
@@ -76,6 +77,96 @@ class FakeArqPool:
         return results
 
 
+class FakeRedisPipeline:
+    """Minimal async Redis pipeline supporting ZSET sliding-window rate-limit commands."""
+
+    def __init__(self, store: "FakeRedis") -> None:
+        self._store = store
+        self._ops: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def zremrangebyscore(self, key: str, min_score: int | float, max_score: int | float) -> "FakeRedisPipeline":
+        self._ops.append(("zremrangebyscore", (key, min_score, max_score), {}))
+        return self
+
+    def zadd(self, key: str, mapping: dict[str, int | float]) -> "FakeRedisPipeline":
+        self._ops.append(("zadd", (key, mapping), {}))
+        return self
+
+    def zcard(self, key: str) -> "FakeRedisPipeline":
+        self._ops.append(("zcard", (key,), {}))
+        return self
+
+    def zrange(self, key: str, start: int, end: int, *, withscores: bool = False) -> "FakeRedisPipeline":
+        self._ops.append(("zrange", (key, start, end), {"withscores": withscores}))
+        return self
+
+    def pexpire(self, key: str, ms: int) -> "FakeRedisPipeline":
+        self._ops.append(("pexpire", (key, ms), {}))
+        return self
+
+    async def execute(self) -> list[Any]:
+        results = [getattr(self._store, f"_sync_{name}")(*args, **kwargs) for name, args, kwargs in self._ops]
+        self._ops.clear()
+        return results
+
+
+class FakeRedis:
+    """In-memory async Redis stand-in for deterministic rate-limit and health checks."""
+
+    def __init__(self) -> None:
+        self._zsets: dict[str, dict[str, float]] = {}
+
+    def pipeline(self) -> FakeRedisPipeline:
+        return FakeRedisPipeline(self)
+
+    def _sync_zremrangebyscore(self, key: str, min_score: int | float, max_score: int | float) -> int:
+        zset = self._zsets.get(key)
+        if not zset:
+            return 0
+        to_remove = [m for m, s in zset.items() if min_score <= s <= max_score]
+        for m in to_remove:
+            del zset[m]
+        return len(to_remove)
+
+    def _sync_zadd(self, key: str, mapping: dict[str, int | float]) -> int:
+        zset = self._zsets.setdefault(key, {})
+        added = 0
+        for member, score in mapping.items():
+            if member not in zset:
+                added += 1
+            zset[member] = float(score)
+        return added
+
+    def _sync_zcard(self, key: str) -> int:
+        return len(self._zsets.get(key, {}))
+
+    def _sync_zrange(self, key: str, start: int, end: int, *, withscores: bool = False) -> list[Any]:
+        zset = self._zsets.get(key, {})
+        ordered = sorted(zset.items(), key=lambda item: (item[1], item[0]))
+        stop = None if end == -1 else end + 1
+        sliced = ordered[start:stop]
+        if withscores:
+            return sliced
+        return [member for member, _ in sliced]
+
+    def _sync_pexpire(self, key: str, ms: int) -> bool:
+        return key in self._zsets
+
+    async def zrem(self, key: str, *members: str) -> int:
+        zset = self._zsets.get(key)
+        if not zset:
+            return 0
+        removed = 0
+        for member in members:
+            if member in zset:
+                del zset[member]
+                removed += 1
+        return removed
+
+    async def ping(self) -> bool:
+        return True
+
+
 def sign_upi_webhook(payload: dict, *, secret: str | None = None) -> tuple[bytes, dict[str, str]]:
     raw = json.dumps(payload).encode("utf-8")
     sig = hmac.new(
@@ -127,19 +218,25 @@ def fake_arq() -> FakeArqPool:
 
 
 @pytest.fixture
+def fake_redis() -> FakeRedis:
+    return FakeRedis()
+
+
+@pytest.fixture
 async def db_session() -> AsyncGenerator[AsyncSession, None]:
     async with TestSessionLocal() as session:
         yield session
 
 
 @pytest.fixture
-async def client(fake_arq: FakeArqPool) -> AsyncGenerator[httpx.AsyncClient, None]:
+async def client(fake_arq: FakeArqPool, fake_redis: FakeRedis) -> AsyncGenerator[httpx.AsyncClient, None]:
     async def _override_get_db():
         async with TestSessionLocal() as session:
             yield session
 
     fastapi_app.dependency_overrides[get_db] = _override_get_db
     fastapi_app.state.arq = fake_arq
+    fastapi_app.state.redis = fake_redis
 
     transport = httpx.ASGITransport(app=fastapi_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test/api/v1") as ac:

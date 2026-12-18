@@ -14,6 +14,21 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 60 * 24
     upi_webhook_secret: str = Field(min_length=16)
 
+    # --- Runtime & Perimeter Hardening (Track 2) ---
+    app_env: Literal["development", "staging", "production"] = "development"
+    cors_origins: str = "http://localhost:8081,http://localhost:19006,http://localhost:3000"
+    enable_docs: bool | None = None
+    trust_proxy_headers: bool = False
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    log_format: Literal["json", "text"] = "json"
+
+    rate_limit_enabled: bool = True
+    rate_limit_auth_per_minute: int = Field(default=20, ge=1, le=10000)
+    rate_limit_orders_per_minute: int = Field(default=30, ge=1, le=10000)
+    rate_limit_webhooks_per_minute: int = Field(default=120, ge=1, le=10000)
+
+    idempotency_ttl_hours: int = Field(default=24, ge=1, le=168)
+
     # --- Payments (dev | razorpay) ---
     payment_provider: Literal["dev", "razorpay"] = "dev"
     razorpay_key_id: str | None = None
@@ -40,7 +55,18 @@ class Settings(BaseSettings):
     osrm_base_url: str | None = None
     routing_timeout_seconds: float = Field(default=2.0, gt=0.1, le=10.0)
 
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def docs_enabled(self) -> bool:
+        if self.enable_docs is not None:
+            return self.enable_docs
+        return self.app_env != "production"
+
     @field_validator(
+        "enable_docs",
         "razorpay_key_id",
         "razorpay_key_secret",
         "razorpay_webhook_secret",
@@ -55,13 +81,17 @@ class Settings(BaseSettings):
         mode="before",
     )
     @classmethod
-    def _empty_str_to_none(cls, value: str | None) -> str | None:
+    def _empty_str_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         return value
 
     @model_validator(mode="after")
-    def _validate_live_provider_credentials(self) -> "Settings":
+    def _validate_runtime_and_live_providers(self) -> "Settings":
+        if self.app_env == "production" and "*" in self.cors_origins_list:
+            raise ValueError(
+                "CORS_ORIGINS='*' is not permitted when APP_ENV=production and credentials are enabled"
+            )
         if self.payment_provider == "razorpay":
             if not (self.razorpay_key_id and self.razorpay_key_secret and self.razorpay_webhook_secret):
                 raise ValueError(

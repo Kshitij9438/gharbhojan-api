@@ -4,13 +4,14 @@ from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.audit import record_audit
 from app.core.database import get_db
+from app.core.idempotency import claim_idempotency_key, complete_idempotency_record
 from app.core.security import get_current_user, require_roles
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import (
@@ -127,6 +128,7 @@ async def _load_order_full(db: AsyncSession, order_id: uuid.UUID) -> Order:
             select(Order)
             .where(Order.id == order_id)
             .options(selectinload(Order.items), selectinload(Order.events))
+            .execution_options(populate_existing=True)
         )
     ).scalar_one()
 
@@ -337,9 +339,20 @@ async def quote_order(
 async def place_order(
     body: OrderCreateRequest,
     request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
+    idem = await claim_idempotency_key(
+        db,
+        user_id=customer.id,
+        endpoint="POST /api/v1/orders",
+        raw_key=idempotency_key,
+        body=body,
+    )
+    if idem.replay_response is not None:
+        return idem.replay_response
+
     today_ist = ist_today()
     if body.order_type == OrderType.IMMEDIATE:
         service_date = today_ist
@@ -550,6 +563,12 @@ async def place_order(
         entity_id=str(order.id),
         is_transactional=True,
     )
+    serialized = _serialize_order(await _load_order_full(db, order.id), customer.role)
+    complete_idempotency_record(
+        idem.record,
+        status_code=status.HTTP_201_CREATED,
+        response_body=serialized.model_dump(mode="json"),
+    )
     await db.commit()
 
     await request.app.state.arq.enqueue_job(
@@ -559,7 +578,7 @@ async def place_order(
     )
     await enqueue_push_deliveries(request.app.state.arq, [notif])
 
-    return _serialize_order(await _load_order_full(db, order.id), customer.role)
+    return serialized
 
 
 @router.get("", response_model=list[OrderOut])
