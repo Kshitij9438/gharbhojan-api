@@ -21,6 +21,7 @@ from app.domain.dispatch import (
 )
 from app.domain.geo import is_fssai_valid, ist_today
 from app.domain.notifications import create_notification, enqueue_push_deliveries
+from app.integrations import ProviderError, get_storage_provider
 from app.models import (
     AccountStatus,
     AuditLog,
@@ -548,7 +549,7 @@ async def view_application_documents(
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-012: Sole admin endpoint exposing file_key & document_number, with mandatory audit log."""
+    """FR-012: Sole admin endpoint exposing file_key, document_number & signed download_url, with mandatory audit log."""
     app_rec = (
         await db.execute(
             select(KitchenApplication)
@@ -568,7 +569,18 @@ async def view_application_documents(
         details={"doc_count": len(app_rec.documents)},
     )
     await db.commit()
-    return [VerificationDocOut.model_validate(d) for d in app_rec.documents]
+
+    storage = get_storage_provider()
+    docs_out: list[VerificationDocOut] = []
+    for doc in app_rec.documents:
+        try:
+            signed_url: str | None = storage.create_presigned_download(file_key=doc.file_key)
+        except ProviderError:
+            signed_url = None
+        docs_out.append(
+            VerificationDocOut.model_validate(doc).model_copy(update={"download_url": signed_url})
+        )
+    return docs_out
 
 
 @router.post("/documents/{document_id}/review", response_model=VerificationDocOut)

@@ -1,6 +1,7 @@
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -108,6 +109,7 @@ class CustomerSubscriptionOut(ORMBase):
     served_meals: int
     skipped_meals: int
     payment_reference: str | None = None
+    checkout_payload: dict[str, Any] | None = None
     refund_initiated: bool = False
     fulfilments: list[FulfilmentOut]
     missed_meals: int = 0
@@ -210,6 +212,7 @@ class FulfilmentPaymentRequest(BaseModel):
 class FulfilmentPaymentResponse(BaseModel):
     fulfilment: FulfilmentOut
     provider_reference: str | None = None
+    checkout_payload: dict[str, Any] | None = None
 
 
 class KitchenFulfilmentItemOut(BaseModel):

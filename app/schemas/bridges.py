@@ -52,6 +52,9 @@ class VerificationDocOut(ORMBase):
     metadata_category: str | None
     valid_until: date | None
     verification_status: DocumentVerificationStatus
+    download_url: str | None = None
+
+
 class VerificationDocSummaryOut(ORMBase):
     """FR-012: Redacted metadata for queue views; file_key/document_number require audited access."""
 
@@ -60,6 +63,7 @@ class VerificationDocSummaryOut(ORMBase):
     metadata_category: str | None
     valid_until: date | None
     verification_status: DocumentVerificationStatus
+
 
 class KitchenMeOut(BaseModel):
     kitchen: KitchenOwnerProfileOut | None

@@ -21,6 +21,7 @@ from app.api.v1 import (
     subscriptions,
     support,
     trust,
+    uploads,
     webhooks,
 )
 from app.core.config import settings
@@ -66,7 +67,7 @@ app.include_router(subscriptions.router, prefix="/api/v1")
 app.include_router(trust.router, prefix="/api/v1")
 app.include_router(ledger.router, prefix="/api/v1")
 app.include_router(notifications.router, prefix="/api/v1")
-
+app.include_router(uploads.router, prefix="/api/v1")
 
 
 @app.get("/health")
