@@ -58,7 +58,7 @@ async def resolve_undeliverable_order(
     staff: User = Depends(require_roles(UserRole.SUPPORT, UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-096, FR-070, BR-014, BR-027, BR-028: Fault attribution, capped refund (order or subscription) & COD safeguard."""
+    """FR-096, FR-070, BR-014, BR-027, BR-028: Fault attribution, capped refund or kitchen credit & COD safeguard."""
     order = (await db.execute(select(Order).where(Order.id == order_id).with_for_update())).scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -73,6 +73,7 @@ async def resolve_undeliverable_order(
 
     refund_issued = False
     refund_id: str | None = None
+    kitchen_credited = False
 
     is_sub_order, sub_refund_id = await reconcile_failed_subscription_order(
         db,
@@ -84,37 +85,47 @@ async def resolve_undeliverable_order(
     if is_sub_order:
         refund_id = sub_refund_id
         refund_issued = refund_id is not None
-    elif (
-        body.fault_attribution != FaultAttribution.CUSTOMER
-        and order.payment_method == PaymentMethod.UPI
-        and order.payment_status == PaymentStatus.PAID
-    ):
-        paid_payment = (
-            await db.execute(
-                select(Payment).where(
-                    Payment.order_id == order.id,
-                    Payment.status == PaymentStatus.PAID,
-                    Payment.method == PaymentMethod.UPI,
+        kitchen_credited = (
+            body.fault_attribution == FaultAttribution.CUSTOMER
+            and order.payment_method == PaymentMethod.UPI
+            and order.payment_status == PaymentStatus.PAID
+        )
+    elif order.payment_method == PaymentMethod.UPI and order.payment_status == PaymentStatus.PAID:
+        if body.fault_attribution != FaultAttribution.CUSTOMER:
+            paid_payment = (
+                await db.execute(
+                    select(Payment).where(
+                        Payment.order_id == order.id,
+                        Payment.status == PaymentStatus.PAID,
+                        Payment.method == PaymentMethod.UPI,
+                    )
                 )
-            )
-        ).scalars().first()
-        if paid_payment is not None:
-            pay_rem = await remaining_refundable_amount(db, paid_payment)
-            target_rem = await remaining_target_refundable_amount(
-                db, max_amount=order.total_amount, order_id=order.id
-            )
-            amt = min(order.total_amount, pay_rem, target_rem)
-            if amt > Decimal("0.00"):
-                refund = Refund(
-                    order_id=order.id,
-                    payment_id=paid_payment.id,
-                    amount=amt,
-                    reason=f"Undeliverable ({body.fault_attribution.value} fault): {body.reason}",
+            ).scalars().first()
+            if paid_payment is not None:
+                pay_rem = await remaining_refundable_amount(db, paid_payment)
+                target_rem = await remaining_target_refundable_amount(
+                    db, max_amount=order.total_amount, order_id=order.id
                 )
-                db.add(refund)
-                await db.flush()
-                refund_id = str(refund.id)
-                refund_issued = True
+                amt = min(order.total_amount, pay_rem, target_rem)
+                if amt > Decimal("0.00"):
+                    refund = Refund(
+                        order_id=order.id,
+                        payment_id=paid_payment.id,
+                        amount=amt,
+                        reason=f"Undeliverable ({body.fault_attribution.value} fault): {body.reason}",
+                    )
+                    db.add(refund)
+                    await db.flush()
+                    refund_id = str(refund.id)
+                    refund_issued = True
+        else:
+            # Customer-fault undeliverable on paid UPI: credit kitchen so funds never strand with the platform
+            await credit_order_delivery(
+                db,
+                order=order,
+                reason_prefix="Customer-fault undeliverable order",
+            )
+            kitchen_credited = True
 
     if body.fault_attribution == FaultAttribution.CUSTOMER and order.payment_method == PaymentMethod.COD:
         customer = (await db.execute(select(User).where(User.id == order.customer_id).with_for_update())).scalar_one()
@@ -137,7 +148,10 @@ async def resolve_undeliverable_order(
             status=OrderStatus.UNDELIVERABLE,
             actor_id=staff.id,
             actor_role=staff.role.value,
-            note=f"Undeliverable closed — fault: {body.fault_attribution.value} (refund_issued={refund_issued})",
+            note=(
+                f"Undeliverable closed — fault: {body.fault_attribution.value} "
+                f"(refund_issued={refund_issued}, kitchen_credited={kitchen_credited})"
+            ),
         )
     )
     record_audit(
@@ -151,6 +165,7 @@ async def resolve_undeliverable_order(
             "fault_attribution": body.fault_attribution.value,
             "refund_issued": refund_issued,
             "refund_id": refund_id,
+            "kitchen_credited": kitchen_credited,
         },
     )
     await db.commit()
@@ -163,6 +178,7 @@ async def resolve_undeliverable_order(
         "fault_attribution": body.fault_attribution.value,
         "refund_issued": refund_issued,
         "refund_id": refund_id,
+        "kitchen_credited": kitchen_credited,
     }
 
 
@@ -556,7 +572,7 @@ async def force_cancel_order(
                     await db.flush()
                     refund_id = str(refund.id)
         else:
-            # Bug 5: Mirror subscription no-refund policy so paid ordinary funds never strand with the platform
+            # Mirror subscription no-refund policy so paid ordinary funds never strand with the platform
             await credit_order_delivery(
                 db,
                 order=order,

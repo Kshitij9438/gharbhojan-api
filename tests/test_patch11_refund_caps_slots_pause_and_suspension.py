@@ -2,18 +2,30 @@ import uuid
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 
+from alembic.config import Config
 from sqlalchemy import select, text
 
+from alembic import command
 from app.domain.geo import IST, WEEKDAY_NAMES, ist_today
 from app.models import (
+    AuditLog,
     CustomerSubscription,
+    DocumentType,
+    DocumentVerificationStatus,
+    FulfilmentStatus,
     Kitchen,
+    KitchenApplication,
+    KitchenLedgerEntry,
+    LedgerEntryType,
     OrderStatus,
+    PayoutStatus,
     RefundStatus,
+    SubscriptionFulfilment,
     SubscriptionStatus,
+    VerificationDocument,
 )
 from app.workers.tasks import auto_dispatch_due_fulfilments, sweep_overdue_timers
-from tests.conftest import sign_upi_webhook
+from tests.conftest import sign_upi_webhook, test_engine
 
 
 async def _place_and_pay_order(client, seed_base) -> dict:
@@ -453,3 +465,205 @@ async def test_no_refund_ordinary_force_cancel_suspension_inflight_and_manual_di
     assert (
         await client.get(f"/orders/{o_transit['id']}", headers=adm_h)
     ).json()["status"] == OrderStatus.PARTNER_ASSIGNED.value
+
+
+async def test_customer_fault_undeliverable_credits_kitchen_zero_pausable_blocked_and_legacy_migration(
+    client, seed_base, db_session, fake_arq
+):
+    """Customer-fault undeliverable credits kitchen (reversible on dispute), pause with 0 pausable returns 409, and Patch 11 data migration works on populated legacy rows."""
+    cust_h, kit_h, dp_h, sup_h = (
+        seed_base["cust_h"],
+        seed_base["kit_h"],
+        seed_base["dp_h"],
+        seed_base["support_h"],
+    )
+
+    # 1. Ordinary paid UPI order marked UNDELIVERABLE with customer fault -> credits kitchen (₹145.20)
+    o = await _place_and_pay_order(client, seed_base)
+    await client.post(f"/orders/{o['id']}/kitchen/prepare", headers=kit_h)
+    await client.post(f"/orders/{o['id']}/kitchen/ready", headers=kit_h)
+    offer = (await client.get("/delivery/offers", headers=dp_h)).json()[0]
+    await client.post(f"/delivery/offers/{offer['id']}/accept", headers=dp_h)
+    await client.post(f"/delivery/orders/{o['id']}/pickup", headers=dp_h)
+    await client.post(f"/delivery/orders/{o['id']}/undeliverable", headers=dp_h, json={"reason": "Customer unreachable"})
+
+    attr = await client.post(
+        f"/operations/orders/{o['id']}/attribute-undeliverable",
+        headers=sup_h,
+        json={"fault_attribution": "customer", "reason": "No answer after 3 calls"},
+    )
+    assert attr.status_code == 200
+    assert attr.json()["refund_issued"] is False
+    assert attr.json()["kitchen_credited"] is True
+
+    ledger_after_attr = (await client.get("/ledger/kitchen/me", headers=kit_h)).json()
+    assert Decimal(ledger_after_attr["pending_payable_balance"]) == Decimal("145.20")
+
+    # Subsequent OQ-019 support exception dispute refund with debit_kitchen=True reverses the earned credit cleanly
+    disp = await client.post(
+        f"/operations/orders/{o['id']}/dispute-refund",
+        headers=sup_h,
+        json={"reason": "Goodwill exception after customer callback", "debit_kitchen": True},
+    )
+    assert disp.status_code == 200 and disp.json()["ledger_debited"] is True
+    ledger_after_disp = (await client.get("/ledger/kitchen/me", headers=kit_h)).json()
+    assert Decimal(ledger_after_disp["pending_payable_balance"]) == Decimal("0.00")
+
+    # 2. Daily subscription whose single meal is already dispatched CANNOT be paused (409)
+    daily_plan = (
+        await client.post(
+            "/subscriptions/plans",
+            headers=kit_h,
+            json={
+                "title": "Single Dispatched Meal",
+                "plan_type": "daily",
+                "slots": ["Lunch"],
+                "eligible_days": list(WEEKDAY_NAMES),
+                "duration_days": 1,
+                "price": "150.00",
+                "per_meal_price": "150.00",
+            },
+        )
+    ).json()
+    sub_daily = (
+        await client.post(
+            "/subscriptions",
+            headers=cust_h,
+            json={
+                "plan_id": daily_plan["id"],
+                "address_id": str(seed_base["address"].id),
+                "payment_option": "full_plan",
+                "start_date": ist_today().isoformat(),
+            },
+        )
+    ).json()
+    raw, h = sign_upi_webhook({"provider_reference": sub_daily["payment_reference"], "status": "succeeded", "amount": "150.00"})
+    await client.post("/webhooks/upi", content=raw, headers=h)
+    await client.post(f"/subscriptions/fulfilments/{sub_daily['fulfilments'][0]['id']}/dispatch", headers=kit_h)
+
+    r_pause_empty = await client.post(f"/subscriptions/{sub_daily['id']}/pause-toggle", headers=cust_h)
+    assert r_pause_empty.status_code == 409
+
+    # 3. Verify Patch 11 Alembic data migration on populated legacy upfront credit & drifted FSSAI date
+    monthly_plan = (
+        await client.post(
+            "/subscriptions/plans",
+            headers=kit_h,
+            json={
+                "title": "Legacy Migration 20-Day",
+                "plan_type": "monthly",
+                "slots": ["Lunch"],
+                "eligible_days": list(WEEKDAY_NAMES),
+                "duration_days": 20,
+                "price": "2000.00",
+                "per_meal_price": "100.00",
+            },
+        )
+    ).json()
+    sub_legacy = (
+        await client.post(
+            "/subscriptions",
+            headers=cust_h,
+            json={
+                "plan_id": monthly_plan["id"],
+                "address_id": str(seed_base["address"].id),
+                "payment_option": "full_plan",
+                "start_date": ist_today().isoformat(),
+            },
+        )
+    ).json()
+    raw_m, h_m = sign_upi_webhook({"provider_reference": sub_legacy["payment_reference"], "status": "succeeded", "amount": "2000.00"})
+    await client.post("/webhooks/upi", content=raw_m, headers=h_m)
+
+    # Mark 1 of 20 meals delivered and seed a pre-Patch-10 upfront ledger credit (order_id=None, idempotency_key=None)
+    first_f = (
+        await db_session.execute(
+            select(SubscriptionFulfilment).where(
+                SubscriptionFulfilment.id == uuid.UUID(sub_legacy["fulfilments"][0]["id"])
+            )
+        )
+    ).scalar_one()
+    first_f.status = FulfilmentStatus.DELIVERED
+
+    legacy_entry = KitchenLedgerEntry(
+        kitchen_id=seed_base["kitchen"].id,
+        order_id=None,
+        subscription_id=uuid.UUID(sub_legacy["id"]),
+        entry_type=LedgerEntryType.CUSTOMER_MEAL_SUBSCRIPTION,
+        description="Legacy pre-Patch-10 upfront subscription credit",
+        gross_amount=Decimal("2000.00"),
+        commission_amount=Decimal("240.00"),
+        adjustment_amount=Decimal("0.00"),
+        net_amount=Decimal("1760.00"),
+        payout_status=PayoutStatus.PENDING,
+        idempotency_key=None,
+    )
+    db_session.add(legacy_entry)
+
+    # Attach verified FSSAI doc expiring in 180 days (kitchen currently has +365 days, no admin override audit)
+    verified_doc_date = ist_today() + timedelta(days=180)
+    app_rec = (
+        await db_session.execute(
+            select(KitchenApplication).where(KitchenApplication.kitchen_id == seed_base["kitchen"].id)
+        )
+    ).scalar_one()
+    db_session.add(
+        VerificationDocument(
+            application_id=app_rec.id,
+            doc_type=DocumentType.FSSAI_LICENCE,
+            file_key="docs/verified_fssai_legacy.pdf",
+            valid_until=verified_doc_date,
+            verification_status=DocumentVerificationStatus.VERIFIED,
+            reviewed_by=seed_base["admin"].id,
+            reviewed_at=datetime.now(UTC),
+        )
+    )
+    await db_session.commit()
+    legacy_entry_id = legacy_entry.id
+    kitchen_id = seed_base["kitchen"].id
+
+    def _alembic_downgrade(connection) -> None:
+        cfg = Config("alembic.ini")
+        cfg.attributes["connection"] = connection
+        command.downgrade(cfg, "f6a7b8c9d0e1")
+
+    def _alembic_upgrade(connection) -> None:
+        cfg = Config("alembic.ini")
+        cfg.attributes["connection"] = connection
+        command.upgrade(cfg, "head")
+
+    try:
+        async with test_engine.begin() as conn:
+            await conn.run_sync(_alembic_downgrade)
+        async with test_engine.begin() as conn:
+            await conn.run_sync(_alembic_upgrade)
+    finally:
+        async with test_engine.begin() as conn:
+            await conn.run_sync(_alembic_upgrade)
+
+    db_session.expire_all()
+    rev_entry = (
+        await db_session.execute(
+            select(KitchenLedgerEntry).where(
+                KitchenLedgerEntry.idempotency_key == f"legacy_sub_unearned_reversal:{legacy_entry_id}"
+            )
+        )
+    ).scalar_one()
+    assert rev_entry.gross_amount == Decimal("-1900.00")
+    assert rev_entry.commission_amount == Decimal("-228.00")
+    assert rev_entry.net_amount == Decimal("-1672.00")
+
+    synced_kitchen = (
+        await db_session.execute(select(Kitchen).where(Kitchen.id == kitchen_id))
+    ).scalar_one()
+    assert synced_kitchen.fssai_valid_until == verified_doc_date
+
+    sync_audit = (
+        await db_session.execute(
+            select(AuditLog).where(
+                AuditLog.action == "kitchen.fssai_synced_from_verified_doc",
+                AuditLog.target_id == str(kitchen_id),
+            )
+        )
+    ).scalars().first()
+    assert sync_audit is not None

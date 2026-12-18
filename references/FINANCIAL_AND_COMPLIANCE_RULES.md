@@ -16,7 +16,7 @@
 
 | Event | Ledger Entry Type | Gross | Commission | Net | Idempotency Key Pattern |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| One-time order `delivered` (or paid `force-cancel` with `issue_refund=false`) | `order_payout` | `order.subtotal` | `subtotal * commission_rate_snapshot` | `gross - commission` | `order_delivery:{order.id}` |
+| One-time order `delivered`, paid `force-cancel` (`issue_refund=false`), or paid customer-fault `undeliverable` | `order_payout` | `order.subtotal` | `subtotal * commission_rate_snapshot` | `gross - commission` | `order_delivery:{order.id}` |
 | Subscription meal `delivered` or no-refund close (`full_plan` or `per_meal`) | `customer_meal_subscription` | `sub.price_snapshot / N` (`full_plan`) or `order.subtotal` (`per_meal`) | `gross * commission_rate_snapshot` | `gross - commission` | `fulfilment_earned:{fulfilment.id}` |
 | Full-plan subscription UPI verified | *(none)* | — | — | `0.00` | No upfront unearned credit (`ADR-003`). |
 | Patch 11 legacy upfront credit reversal (migration `a7b8c9d0e1f2`) | `customer_meal_subscription` | `-rev_gross` | `-rev_comm` | `-(rev_gross - rev_comm)` | `legacy_sub_unearned_reversal:{ledger_id}` |
@@ -44,7 +44,7 @@
 - **Subscription Skip (`skip-next`):** Immediately initiates a `1/N` refund (`full_plan`) or paid meal refund (`per_meal`) on skip, guarded by both payment and fulfilment caps.
 - **Undeliverable Fault Attribution (`FR-096`, `BR-027`, `BR-028`):**
   - `kitchen`, `delivery_partner`, or `platform` fault → initiates capped full order or meal refund for paid UPI.
-  - `customer` fault → no automatic refund (and kitchen earns the meal credit for prepaid subscription meals); if COD, increments `customer.cod_failed_count` and applies `cod_suspension_days` suspension once `cod_max_failed_before_suspend` is reached.
+  - `customer` fault → no automatic refund, and the kitchen earns the order/meal credit for paid UPI (reversible if Support later issues a `debit_kitchen=true` dispute refund); if COD, increments `customer.cod_failed_count` and applies `cod_suspension_days` suspension once `cod_max_failed_before_suspend` is reached.
   - Support/Admin may issue an audited post-delivery or post-attribution exception refund via `POST /api/v1/operations/orders/{id}/dispute-refund` (`409` if an `undeliverable` order has not yet been attributed).
 
 ---

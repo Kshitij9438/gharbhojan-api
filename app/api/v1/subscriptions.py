@@ -745,7 +745,7 @@ async def pause_or_resume_subscription(
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
-    """OQ-003 & Bug 4: Pausing records paused_at; resuming enforces max pause duration & extends elapsed meals."""
+    """OQ-003 & Bug 4: Pausing requires >=1 undispatched upcoming meal; resuming enforces max pause duration & extends elapsed meals."""
     sub = (
         await db.execute(
             select(CustomerSubscription)
@@ -767,12 +767,21 @@ async def pause_or_resume_subscription(
     kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == sub.kitchen_id))).scalar_one()
 
     if sub.status == SubscriptionStatus.ACTIVE:
+        pausable = [
+            f
+            for f in sub.fulfilments
+            if f.status == FulfilmentStatus.SCHEDULED and f.scheduled_date >= today_ist and f.order_id is None
+        ]
+        if not pausable:
+            raise HTTPException(
+                status_code=409,
+                detail="No upcoming undispatched meals available to pause",
+            )
         sub.status = SubscriptionStatus.PAUSED
         sub.paused_at = now
         action_word = "paused"
-        for f in sub.fulfilments:
-            if f.status == FulfilmentStatus.SCHEDULED and f.scheduled_date >= today_ist and f.order_id is None:
-                f.status = FulfilmentStatus.PAUSED
+        for f in pausable:
+            f.status = FulfilmentStatus.PAUSED
     else:
         cfg = await get_or_create_platform_config(db)
         if sub.paused_at is not None and now > sub.paused_at + timedelta(days=cfg.max_subscription_pause_days):

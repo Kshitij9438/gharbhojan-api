@@ -121,7 +121,7 @@ async def upi_payment_webhook(
                 payment.verified_at = now
                 existing_refund = (
                     await db.execute(select(Refund).where(Refund.payment_id == payment.id))
-                ).scalar_one_or_none()
+                ).scalars().first()
                 if not existing_refund:
                     refund = Refund(
                         order_id=order.id,
@@ -251,7 +251,7 @@ async def upi_payment_webhook(
                 payment.verified_at = now
                 existing_refund = (
                     await db.execute(select(Refund).where(Refund.payment_id == payment.id))
-                ).scalar_one_or_none()
+                ).scalars().first()
                 if not existing_refund:
                     refund = Refund(
                         subscription_id=sub.id,
@@ -271,7 +271,7 @@ async def upi_payment_webhook(
                     "refund_id": refund_to_process_id,
                 }
 
-            # Bug 2 (FR-085): Activate subscription WITHOUT upfront unearned kitchen credit;
+            # FR-085: Activate subscription WITHOUT upfront unearned kitchen credit;
             # kitchen earns 1/N per meal upon delivery.
             payment.status = PaymentStatus.PAID
             payment.verified_at = now
@@ -354,7 +354,7 @@ async def upi_payment_webhook(
                 payment.verified_at = now
                 existing_refund = (
                     await db.execute(select(Refund).where(Refund.payment_id == payment.id))
-                ).scalar_one_or_none()
+                ).scalars().first()
                 if not existing_refund:
                     refund = Refund(
                         fulfilment_id=fulfilment.id,
