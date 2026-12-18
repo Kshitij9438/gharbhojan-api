@@ -3,12 +3,13 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
+from app.core.idempotency import claim_idempotency_key, complete_idempotency_record
 from app.core.security import require_roles
 from app.domain.config import get_or_create_platform_config
 from app.domain.geo import WEEKDAY_NAMES, haversine_km, is_fssai_valid, ist_today
@@ -103,6 +104,7 @@ async def _load_sub(db: AsyncSession, sub_id: uuid.UUID, customer_id: uuid.UUID)
             select(CustomerSubscription)
             .where(CustomerSubscription.id == sub_id, CustomerSubscription.customer_id == customer_id)
             .options(selectinload(CustomerSubscription.fulfilments))
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if not sub:
@@ -241,9 +243,20 @@ async def list_kitchen_fulfilments(
 async def subscribe_to_plan(
     body: SubscribeRequest,
     request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     customer: User = Depends(require_roles(UserRole.CUSTOMER)),
     db: AsyncSession = Depends(get_db),
 ):
+    idem = await claim_idempotency_key(
+        db,
+        user_id=customer.id,
+        endpoint="POST /api/v1/subscriptions",
+        raw_key=idempotency_key,
+        body=body,
+    )
+    if idem.replay_response is not None:
+        return idem.replay_response
+
     plan = (
         await db.execute(
             select(SubscriptionPlan)
@@ -391,6 +404,13 @@ async def subscribe_to_plan(
             )
         )
 
+    loaded = await _load_sub(db, sub.id, customer.id)
+    serialized = _serialize_sub(loaded, payment_reference=payment_ref, checkout_payload=checkout_payload)
+    complete_idempotency_record(
+        idem.record,
+        status_code=status.HTTP_201_CREATED,
+        response_body=serialized.model_dump(mode="json"),
+    )
     await db.commit()
 
     if is_full_plan:
@@ -400,8 +420,7 @@ async def subscribe_to_plan(
             _defer_by=timedelta(seconds=cfg.upi_payment_seconds),
         )
 
-    loaded = await _load_sub(db, sub.id, customer.id)
-    return _serialize_sub(loaded, payment_reference=payment_ref, checkout_payload=checkout_payload)
+    return serialized
 
 
 @router.post("/{sub_id}/payment/retry", response_model=CustomerSubscriptionOut)

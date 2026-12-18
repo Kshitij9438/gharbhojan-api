@@ -9,6 +9,8 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
+from app.core.idempotency import purge_expired_idempotency_keys
+from app.core.logging import configure_logging
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import (
     DeferredJob,
@@ -70,6 +72,10 @@ BACKOFF_SCHEDULE_SECONDS = (30, 120, 600, 1800)
 def _backoff_seconds(attempt_count: int) -> int:
     idx = max(0, min(attempt_count - 1, len(BACKOFF_SCHEDULE_SECONDS) - 1))
     return BACKOFF_SCHEDULE_SECONDS[idx]
+
+
+async def worker_startup(ctx) -> None:
+    configure_logging(level=settings.log_level, log_format=settings.log_format)
 
 
 async def deliver_push_notification(ctx, notification_id: str) -> str:
@@ -890,7 +896,8 @@ async def expire_paused_subscriptions(ctx, *, now_utc: datetime | None = None) -
 async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict[str, int]:
     """
     NFR-004 & Postgres-as-outbox: Periodic safety net for overdue timers, waiting dispatch,
-    slot-windowed auto-dispatch, missed meals, stale paused subscriptions, and orphaned outbox items.
+    slot-windowed auto-dispatch, missed meals, stale paused subscriptions, expired idempotency
+    keys, and orphaned outbox items.
     """
     now = datetime.now(UTC)
     outbox_cutoff = now - timedelta(seconds=outbox_min_age_seconds)
@@ -992,6 +999,7 @@ async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict
         "auto_dispatched_fulfilments": 0,
         "missed_fulfilments": 0,
         "expired_paused_subscriptions": 0,
+        "expired_idempotency_keys_purged": 0,
         "stuck_refunds_processed": 0,
         "stuck_pushes_processed": 0,
     }
@@ -1021,6 +1029,10 @@ async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict
             out_notifications=dispatch_notifs,
             out_deferred_jobs=dispatch_deferred_jobs,
         )
+        counts["expired_idempotency_keys_purged"] = await purge_expired_idempotency_keys(
+            db,
+            now_utc=now,
+        )
         await db.commit()
     await enqueue_deferred_jobs(ctx.get("redis"), dispatch_deferred_jobs)
     if ctx.get("redis"):
@@ -1044,6 +1056,7 @@ async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict
 
 
 class WorkerSettings:
+    on_startup = worker_startup
     functions = [
         expire_unaccepted_order,
         expire_unpaid_order,
