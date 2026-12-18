@@ -1,14 +1,18 @@
 # GharBhojan API
 
-Backend service for **GharBhojan** (`v0.2.0`), a hyperlocal home-kitchen marketplace connecting customers with verified independent home cooks, managed delivery partners, and platform operations.
+Backend service for **GharBhojan** (`v0.3.0`), a hyperlocal home-kitchen marketplace connecting customers with verified independent home cooks, managed delivery partners, and platform operations.
 
-Built with **FastAPI**, **PostgreSQL 16 (SQLAlchemy 2.x async + Alembic)**, and **Redis 7 + arq**, designed with deterministic server-side state machines, row-level locking, earned-on-delivery ledger accounting, Postgres-as-outbox reliability, and env-driven provider adapters (`ADR-009`).
+Built with **FastAPI**, **PostgreSQL 16 (SQLAlchemy 2.x async + Alembic)**, and **Redis 7 + arq**, designed with deterministic server-side state machines, row-level locking, earned-on-delivery ledger accounting, Postgres-as-outbox reliability, env-driven provider adapters (`ADR-009`), and production perimeter hardening (`ADR-011`).
 
 ---
 
 ## Core Capabilities
 
 - **Role-Based Access Control (RBAC):** Distinct JWT-authenticated surfaces for `customer`, `kitchen`, `delivery`, `support`, and `admin` roles with Argon2 password hashing and active-account checks on login and every request.
+- **Production Perimeter Hardening (`ADR-011`):**
+  - Durable Postgres-backed `Idempotency-Key` support on `POST /api/v1/orders` and `POST /api/v1/subscriptions` (replays original `201` with `X-Idempotency-Replayed: true`; rejects payload mismatches with `409`; auto-purges expired keys via cron).
+  - Redis `ZSET` sliding-window rate limiting on auth, order/subscription creation, and webhook endpoints (`429` + `Retry-After` / `X-RateLimit-*` headers; fails open on transient Redis outages).
+  - Env-driven `CORS_ORIGINS` (blocks wildcard `*` in `production`), automatic `/docs` / `/redoc` / `/openapi.json` disablement in `production`, baseline security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`), and structured JSON logging with `X-Request-ID`.
 - **Kitchen Onboarding & FSSAI Compliance:** Draft → submit → document verification → approval workflow with 4 mandatory verification documents, presigned uploads (`POST /api/v1/uploads/presign`), audited document access with short-lived signed `download_url`, FSSAI expiry enforcement across discovery/checkout/kitchen transitions/dispatch, an admin compliance review queue, and automatic cancellation/refund of pre-pickup orders on kitchen suspension.
 - **Location-First Discovery & Routed Checkout:** Fast offline Haversine radius discovery, road-routed checkout quotes and orders (`Google Routes API` / `OSRM` with automatic 2-second Haversine fallback), IST `service_date` daily capacity limits, operating day/hour and taxonomy/clock-validated meal-slot enforcement, single-kitchen carts, and immutable order/item snapshots.
 - **Authoritative Order & Payment Lifecycle:**
@@ -28,7 +32,7 @@ Built with **FastAPI**, **PostgreSQL 16 (SQLAlchemy 2.x async + Alembic)**, and 
 ```text
 gharbhojan-api/
 ├── .github/workflows/ci.yml  # GitHub Actions CI (ruff, mypy, bandit, pip-audit, Alembic, pytest)
-├── alembic/                  # Async Alembic config and 15 sequential migrations
+├── alembic/                  # Async Alembic config and 16 sequential migrations
 │   └── versions/
 ├── app/
 │   ├── api/v1/               # 13 role-scoped REST routers
@@ -39,24 +43,24 @@ gharbhojan-api/
 │   │   ├── kitchen.py        # Onboarding application, docs, ops, profile, menu CRUD
 │   │   ├── ledger.py         # Kitchen earnings summary, platform fees, adjustments, payouts
 │   │   ├── notifications.py  # Device tokens and notification inbox
-│   │   ├── orders.py         # Routed quotes, placement, payment selection, kitchen transitions
-│   │   ├── subscriptions.py  # Plans, subscriptions, per-meal pay, dispatch, pause/skip/cancel
+│   │   ├── orders.py         # Routed quotes, idempotent placement, payment selection, kitchen transitions
+│   │   ├── subscriptions.py  # Plans, idempotent subscribe, per-meal pay, dispatch, pause/skip/cancel
 │   │   ├── support.py        # Undeliverable attribution, dispute refunds, manual assign, force-cancel
 │   │   ├── trust.py          # Completed-order reviews, support tickets, notes, audited search
 │   │   ├── uploads.py        # RBAC-scoped presigned upload URLs (verification docs & photos)
 │   │   └── webhooks.py       # Provider-verified UPI payment webhook (dev HMAC & Razorpay)
-│   ├── core/                 # Settings (with provider validation), async DB, JWT/Argon2, audit helper
+│   ├── core/                 # Settings, async DB, JWT/Argon2, audit, idempotency, rate_limit, logging
 │   ├── domain/               # Pure business rules (order state machine, geo/IST, dispatch, ledger, subs)
 │   ├── integrations/         # Protocol-based provider adapters (Razorpay, Expo Push, S3 SigV4, Google/OSRM)
-│   ├── models/               # SQLAlchemy 2.x ORM models & DB constraints
+│   ├── models/               # SQLAlchemy 2.x ORM models & DB constraints (incl. idempotency_keys)
 │   ├── schemas/              # Pydantic v2 request/response contracts
-│   ├── workers/tasks.py      # arq background jobs, backoff retries & 1-minute outbox/timer sweep cron
-│   └── main.py               # FastAPI app (v0.2.0), lifespan (Redis/arq), CORS, /health
+│   ├── workers/tasks.py      # arq background jobs, backoff retries & 1-minute outbox/timer/TTL sweep cron
+│   └── main.py               # create_app() factory (v0.3.0), perimeter_middleware, CORS, /health
 ├── docs/                     # Governance specs (MCP audit, quality gates, 5 agent roles)
 ├── references/               # Verified API contracts, state machines, financial rules & SRS
 ├── scripts/
 │   └── seed_dev.py           # Idempotent development seed data (Bengaluru / Indiranagar)
-├── tests/                    # End-to-end async integration tests against real PostgreSQL (40 tests)
+├── tests/                    # End-to-end async integration tests against real PostgreSQL (45 tests)
 ├── compose.yaml              # PostgreSQL 16 + Redis 7 services
 └── pyproject.toml            # Python 3.12+ dependencies (incl. httpx) & tool configs managed via uv
 ```
@@ -157,8 +161,8 @@ uv run arq app.workers.tasks.WorkerSettings
 ### 6. Verify Health & Interactive Docs
 
 - **Health Check:** `GET http://localhost:8000/health` (checks PostgreSQL and Redis connectivity)
-- **Swagger UI:** `http://localhost:8000/docs`
-- **ReDoc:** `http://localhost:8000/redoc`
+- **Swagger UI:** `http://localhost:8000/docs` (auto-disabled when `APP_ENV=production`)
+- **ReDoc:** `http://localhost:8000/redoc` (auto-disabled when `APP_ENV=production`)
 
 ---
 
@@ -169,11 +173,27 @@ uv run arq app.workers.tasks.WorkerSettings
 | Variable | Required | Constraint / Default | Description |
 | :--- | :---: | :--- | :--- |
 | `DATABASE_URL` | Yes | `postgresql+asyncpg://...` | Async PostgreSQL connection DSN |
-| `REDIS_URL` | Yes | `redis://localhost:6379/0` | Redis DSN used for health checks and `arq` queues |
+| `REDIS_URL` | Yes | `redis://localhost:6379/0` | Redis DSN used for health checks, rate limiting, and `arq` queues |
 | `JWT_SECRET` | Yes | Minimum 32 characters | Secret key for signing HS256 access tokens |
 | `UPI_WEBHOOK_SECRET` | Yes | Minimum 16 characters | HMAC-SHA256 shared secret for dev webhook verification |
 | `JWT_ALGORITHM` | No | `HS256` | JWT signing algorithm |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | No | `1440` (24 hours) | Access token lifetime in minutes |
+
+### Perimeter Hardening (`ADR-011`)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `APP_ENV` | `development` | `development`, `staging`, or `production` |
+| `CORS_ORIGINS` | `http://localhost:8081,...` | Comma-separated allowed origins (`*` rejected in `production`) |
+| `ENABLE_DOCS` | *(blank)* | Leave blank to auto-disable `/docs`, `/redoc`, `/openapi.json` in `production` |
+| `TRUST_PROXY_HEADERS` | `false` | Set `true` behind a trusted reverse proxy to read `X-Forwarded-For` |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
+| `LOG_FORMAT` | `json` | `json` (structured single-line) or `text` |
+| `RATE_LIMIT_ENABLED` | `true` | Enable Redis `ZSET` sliding-window rate limiting |
+| `RATE_LIMIT_AUTH_PER_MINUTE` | `20` | Per-IP limit on `POST /auth/login` and `/auth/register` (`1`–`10000`) |
+| `RATE_LIMIT_ORDERS_PER_MINUTE` | `30` | Per-user limit on `POST /orders` and `/subscriptions` (`1`–`10000`) |
+| `RATE_LIMIT_WEBHOOKS_PER_MINUTE` | `120` | Per-IP limit on `POST /webhooks/upi` (`1`–`10000`) |
+| `IDEMPOTENCY_TTL_HOURS` | `24` | Retention window for Postgres `idempotency_keys` (`1`–`168` hours) |
 
 ### Provider Adapters (`ADR-009`)
 
@@ -222,14 +242,14 @@ All application endpoints are mounted under `/api/v1`.
 
 | Module | Prefix | Key Responsibilities |
 | :--- | :--- | :--- |
-| **Auth & Addresses** | `/api/v1/auth` | Self-registration (`customer`/`kitchen`), login, profile & notification preferences, customer address CRUD |
+| **Auth & Addresses** | `/api/v1/auth` | Self-registration (`customer`/`kitchen`), login (rate-limited), profile & notification preferences, customer address CRUD |
 | **Discovery** | `/api/v1/customer` | Location-filtered kitchen discovery (`lat`/`lng`, cuisine, veg, max price, min rating, search) and kitchen menus |
 | **Kitchen Ops** | `/api/v1/kitchen` | Draft application, document upload, submission, `/me` bundle, profile & operating settings, menu CRUD |
 | **Uploads** | `/api/v1/uploads` | `POST /presign` — RBAC-scoped presigned `PUT` URLs for KYC/FSSAI docs and kitchen/menu/review photos |
-| **Orders** | `/api/v1/orders` | Routed checkout quote (`estimated_travel_mins`, `routing_provider`), order creation, role-scoped listing/detail (with address redaction), pre-accept cancel, UPI/COD selection (`checkout_payload`), kitchen accept/reject/prepare/delay/ready/cancel, refund listing |
-| **Webhooks** | `/api/v1/webhooks` | `POST /upi` — Provider-verified (`X-Webhook-Signature` / `X-Razorpay-Signature`) callbacks for orders, full-plan subscriptions, and per-meal fulfilments |
+| **Orders** | `/api/v1/orders` | Routed checkout quote (`estimated_travel_mins`, `routing_provider`), idempotent order creation (`Idempotency-Key`, rate-limited), role-scoped listing/detail (with address redaction), pre-accept cancel, UPI/COD selection (`checkout_payload`), kitchen accept/reject/prepare/delay/ready/cancel, refund listing |
+| **Webhooks** | `/api/v1/webhooks` | `POST /upi` — Rate-limited, provider-verified (`X-Webhook-Signature` / `X-Razorpay-Signature`) callbacks for orders, full-plan subscriptions, and per-meal fulfilments |
 | **Delivery** | `/api/v1/delivery` | Partner profile, online/location toggle (triggers waiting dispatch), pending offers, accept/reject, active delivery view, pickup/complete/undeliverable |
-| **Subscriptions** | `/api/v1/subscriptions` | Plan publishing & listing, subscribe (`full_plan`/`per_meal`, `checkout_payload`), payment retry, per-meal payment, kitchen fulfilment queue & manual dispatch, pause/resume (with pause-expiry cap), skip-next, cancel, refunds |
+| **Subscriptions** | `/api/v1/subscriptions` | Plan publishing & listing, idempotent subscribe (`Idempotency-Key`, rate-limited, `full_plan`/`per_meal`, `checkout_payload`), payment retry, per-meal payment, kitchen fulfilment queue & manual dispatch, pause/resume (with pause-expiry cap), skip-next, cancel, refunds |
 | **Ledger** | `/api/v1/ledger` | Kitchen earnings summary, admin platform fee charge, manual adjustments, payout settlement |
 | **Reviews & Support** | `/api/v1/reviews`, `/api/v1/support` | Delivered-order reviews, support tickets, public/internal ticket notes, resolution, audited case search |
 | **Operations** | `/api/v1/operations` | Undeliverable fault attribution, post-delivery/post-attribution dispute refunds, manual partner assignment, force-cancel, kitchen incident log |
@@ -240,7 +260,7 @@ All application endpoints are mounted under `/api/v1`.
 
 ## Background Workers & Cron Jobs
 
-Defined in `app/workers/tasks.py` (`WorkerSettings`):
+Defined in `app/workers/tasks.py` (`WorkerSettings`, with `worker_startup` initializing structured JSON logging):
 
 | Task | Trigger | Behavior |
 | :--- | :--- | :--- |
@@ -254,13 +274,13 @@ Defined in `app/workers/tasks.py` (`WorkerSettings`):
 | `auto_dispatch_due_fulfilments` | Cron sweep | Materializes today's paid subscription meals into orders within the configured slot lead window |
 | `resolve_missed_fulfilments` | Cron sweep | Marks past-dated undispatched meals as `missed` and queues capped prepaid refunds |
 | `expire_paused_subscriptions` | Cron sweep | Auto-cancels subscriptions paused beyond `max_subscription_pause_days`, releasing capacity and queuing pro-rata refunds |
-| `sweep_overdue_timers` | Cron (`second=0` every minute) | Safety net recovering overdue timers, waiting delivery dispatch, due/missed/stale-paused subscriptions, and due/stuck `INITIATED` refunds or `QUEUED` pushes |
+| `sweep_overdue_timers` | Cron (`second=0` every minute) | Safety net recovering overdue timers, waiting delivery dispatch, due/missed/stale-paused subscriptions, expired `idempotency_keys`, and due/stuck `INITIATED` refunds or `QUEUED` pushes |
 
 ---
 
 ## Running Tests & Quality Gates
 
-The test suite runs against a dedicated PostgreSQL test database (`<DATABASE_NAME>_test`), automatically created and migrated via `alembic upgrade head` at session start, with tables truncated between tests, an in-memory `FakeArqPool`, and `httpx.MockTransport` for live-adapter verification.
+The test suite runs against a dedicated PostgreSQL test database (`<DATABASE_NAME>_test`), automatically created and migrated via `alembic upgrade head` at session start, with tables truncated between tests, in-memory `FakeArqPool` and `FakeRedis`, and `httpx.MockTransport` for live-adapter verification.
 
 Ensure PostgreSQL is running (`docker compose up -d`), then execute:
 
@@ -275,12 +295,12 @@ uv run pytest -v
 To run a specific test module:
 
 ```bash
-uv run pytest tests/test_track1_provider_adapters.py -v
+uv run pytest tests/test_track2_perimeter_hardening.py -v
 ```
 
 ---
 
-## Provider Modes & Pre-Production Notes
+## Production Rollout Notes
 
-- **Switching to Live Providers:** Local dev and tests default to `PAYMENT_PROVIDER=dev`, `PUSH_PROVIDER=dev`, `STORAGE_PROVIDER=dev`, and `ROUTING_PROVIDER=haversine`. Set the corresponding provider flags and credentials in `.env` to activate Razorpay, Expo Push, Cloudflare R2 / AWS S3, and Google Routes / OSRM without code changes.
-- **Upcoming Perimeter Hardening (Track 2):** Move `CORS_ORIGINS` and Swagger `/docs` visibility into `.env`, add `Idempotency-Key` support on `POST /orders` and `POST /subscriptions`, add Redis sliding-window rate limiting on auth/order/webhook routes, and enable structured JSON logging with `X-Request-ID`.
+- **Live Providers (`ADR-009`):** Local dev and tests default to `PAYMENT_PROVIDER=dev`, `PUSH_PROVIDER=dev`, `STORAGE_PROVIDER=dev`, and `ROUTING_PROVIDER=haversine`. Set the corresponding provider flags and credentials in `.env` to activate Razorpay, Expo Push, Cloudflare R2 / AWS S3, and Google Routes / OSRM without code changes.
+- **Production Perimeter (`ADR-011`):** Set `APP_ENV=production`, explicit comma-separated `CORS_ORIGINS`, `TRUST_PROXY_HEADERS=true` (when behind a reverse proxy/load balancer), and leave `ENABLE_DOCS` blank so Swagger/OpenAPI routes stay disabled.

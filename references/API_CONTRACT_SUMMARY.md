@@ -2,7 +2,7 @@
 
 > **Mount Prefix:** All versioned routes mount under `/api/v1` in `app/main.py` (`GET /health` sits at root).  
 > **Auth Header:** `Authorization: Bearer <HS256 JWT>` (re-verifies `User.status == ACTIVE` on every request).  
-> **Verified Against:** `v0.2.0` — Alembic head `a7b8c9d0e1f2` (Post-Track 1 / `ADR-009`).
+> **Verified Against:** `v0.3.0` — Alembic head `b8c9d0e1f2a3` (Post-Track 2 / `ADR-011`).
 
 ---
 
@@ -11,7 +11,7 @@
 | Prefix | Endpoint | Allowed Roles | Key Contract Notes |
 | :--- | :--- | :--- | :--- |
 | `/` | `GET /health` | Public | Returns `{"status": "ok", "postgres": true, "redis": true}` or `503`. |
-| `/auth` | `POST /register`, `POST /login` | Public | Self-register restricted to `customer` and `kitchen` (`403` for staff/delivery; `409` on duplicate phone or email); login rejects non-active accounts (`403`). |
+| `/auth` | `POST /register`, `POST /login` | Public | Rate-limited (`auth` bucket, default `20/min` per IP). Self-register restricted to `customer` and `kitchen` (`403` for staff/delivery; `409` on duplicate phone or email); login rejects non-active accounts (`403`). |
 | `/auth` | `GET /me`, `PATCH /me` | Any authenticated | `PATCH /me` rejects explicit `null` on non-nullable fields (`422`). |
 | `/auth` | `POST`/`GET`/`PATCH`/`DELETE /addresses` | `customer` | Full customer address CRUD scoped to `user.id`. |
 | `/customer` | `GET /kitchens`, `GET /kitchens/{kitchen_id}/menu` | Public / `customer` | Offline Haversine radius filter, FSSAI filter, IST capacity hiding, penalty demotion. |
@@ -19,16 +19,16 @@
 | `/kitchen` | `GET /me`, `PATCH /profile`, `PATCH /ops` | `kitchen` | `PATCH /ops` requires approved & active kitchen; fail-closed hours/days and taxonomy/clock `meal_slots` validation (`422`). |
 | `/kitchen` | `POST /menu`, `PATCH /menu/{id}`, `PATCH /menu/{id}/availability`, `DELETE /menu/{id}` | `kitchen` | Validates `meal_slots` (`422`); soft-deactivates (`is_active=false`) to preserve order snapshots; rejects `null` on required fields. |
 | `/uploads` | `POST /presign` | `kitchen` / `customer` (purpose-scoped) | `201 Created`; validates role, MIME allowlist, and size ceiling (10 MB for `verification_document`; 5 MB for `kitchen_cover`, `menu_item_photo`, `review_photo`); returns server-owned `file_key`, signed `upload_url`, `headers`, `expires_in`, and `public_url` (`null` for `private/` keys). |
-| `/orders` | `POST /quote`, `POST ""`, `POST /{id}/cancel`, `POST /{id}/payment/select` | `customer` | `POST /quote` returns routed `distance_km`, `estimated_travel_mins`, `routing_provider`, and COD eligibility (`2s` fallback to Haversine); `POST ""` computes route before locking `Kitchen` and creates `waiting_acceptance`; `payment/select` returns `provider_reference` and `checkout_payload` for UPI (`502` if payment gateway fails). |
+| `/orders` | `POST /quote`, `POST ""`, `POST /{id}/cancel`, `POST /{id}/payment/select` | `customer` | `POST /quote` returns routed `distance_km`, `estimated_travel_mins`, `routing_provider`, and COD eligibility (`2s` fallback to Haversine). `POST ""` is rate-limited (`orders` bucket, default `30/min` per user), supports optional `Idempotency-Key` header, computes route before locking `Kitchen`, and creates `waiting_acceptance`. `payment/select` returns `provider_reference` and `checkout_payload` for UPI (`502` if payment gateway fails). |
 | `/orders` | `GET ""`, `GET /{id}`, `GET /{id}/refunds` | Role-scoped | `INT-004` redaction applied; `support` reads write `audit_logs`. |
 | `/orders` | `POST /{id}/kitchen/{accept,reject,prepare,delay,ready,cancel}` | `kitchen` | `accept`, `prepare`, and `ready` reject inactive/suspended or FSSAI-expired kitchens (`403`); `cancel` creates capped refunds and triggers auto-cancel of other pre-pickup orders if reliability auto-suspends kitchen. |
-| `/webhooks` | `POST /upi` | Gateway (HMAC) | Accepts `X-Webhook-Signature` (`dev`) or `X-Razorpay-Signature` (`razorpay`); provider-verified, idempotent, and amount-checked. |
+| `/webhooks` | `POST /upi` | Gateway (HMAC) | Rate-limited (`webhooks` bucket, default `120/min` per IP). Accepts `X-Webhook-Signature` (`dev`) or `X-Razorpay-Signature` (`razorpay`); provider-verified, idempotent, and amount-checked. |
 | `/delivery` | `GET /me`, `GET /active`, `PATCH /availability` | `delivery` | Going online triggers post-commit waiting-order dispatch. |
 | `/delivery` | `GET /offers`, `POST /offers/{id}/{accept,reject}` | `delivery` | `accept` enforces single active delivery via DB partial unique index (`409` on conflict). |
 | `/delivery` | `POST /orders/{id}/{pickup,complete,undeliverable}` | `delivery` | `complete` posts idempotent earned ledger credit; `undeliverable` escalates to operations. |
 | `/subscriptions` | `POST /plans`, `GET /kitchen/fulfilments`, `POST /fulfilments/{id}/dispatch` | `kitchen` | Plans validate `slots` against taxonomy/clock and kitchen `meal_slots` & `operating_days`; manual dispatch requires `kitchen.is_open` (`409` if closed) and today IST. |
 | `/subscriptions` | `GET /plans` | Public | Filters out inactive or FSSAI-expired kitchens. |
-| `/subscriptions` | `POST ""`, `GET /mine`, `POST /{id}/payment/retry`, `POST /{id}/fulfilments/{fid}/pay`, `GET /{id}/refunds`, `POST /{id}/{pause-toggle,skip-next,cancel}` | `customer` | Capacity counts `active` + `pending_payment` + `paused`; UPI checkout/retry/per-meal pay return `checkout_payload` (`502` on gateway outage); pause requires ≥1 undispatched upcoming meal (`409`), stamps `paused_at`, and auto-cancels/refunds if resumed past `max_subscription_pause_days` (`409`); skip refunds immediately (capped); resume extends elapsed paused days. |
+| `/subscriptions` | `POST ""`, `GET /mine`, `POST /{id}/payment/retry`, `POST /{id}/fulfilments/{fid}/pay`, `GET /{id}/refunds`, `POST /{id}/{pause-toggle,skip-next,cancel}` | `customer` | `POST ""` is rate-limited (`orders` bucket) and supports optional `Idempotency-Key` header. Capacity counts `active` + `pending_payment` + `paused`; UPI checkout/retry/per-meal pay return `checkout_payload` (`502` on gateway outage); pause requires ≥1 undispatched upcoming meal (`409`), stamps `paused_at`, and auto-cancels/refunds if resumed past `max_subscription_pause_days` (`409`); skip refunds immediately (capped); resume extends elapsed paused days. |
 | `/ledger` | `GET /kitchen/me` | `kitchen` | Returns positive `completed_order_count`, gross sales, commission, adjustments, isolated `refund_reversal:` reversals, platform fees, pending & settled totals. |
 | `/ledger` | `POST /admin/{platform-fee,adjustment,settle-payout}` | `admin` | All actions audited; settlement requires positive net pending balance (`409` on duplicate `provider_reference`). |
 | `/operations` | `POST /orders/{id}/{attribute-undeliverable,dispute-refund,force-cancel}`, `GET /kitchens/{id}/incidents` | `support`, `admin` | `attribute-undeliverable` credits kitchen on `customer` fault and refunds on non-customer fault; `dispute-refund` requires prior `UndeliverableResolution` for `undeliverable` orders (`409`) and enforces per-order/per-meal caps; `force-cancel` returns `409` on `undeliverable` and credits kitchen on paid ordinary orders when `issue_refund=false`. |
@@ -41,7 +41,27 @@
 
 ---
 
-## 2. Privacy Redaction & Storage Isolation Contracts
+## 2. Perimeter Headers, Idempotency & Rate Limiting (`ADR-011`)
+
+### Request Tracing & Baseline Security Headers
+- Every response echoes a sanitized `X-Request-ID` (`^[A-Za-z0-9._-]{1,64}$`, or a freshly minted 32-char UUID4 hex if absent/invalid).
+- Every response includes `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
+- OpenAPI docs (`/docs`, `/redoc`, `/openapi.json`) return `404` when `APP_ENV=production` (unless overridden via `ENABLE_DOCS=true`).
+
+### Idempotency Contract (`POST /api/v1/orders`, `POST /api/v1/subscriptions`)
+- **Header:** Optional `Idempotency-Key` (`^[A-Za-z0-9._:-]{1,128}$`; invalid format → `422`).
+- **Scope:** `(user_id, endpoint, key)` stored in Postgres `idempotency_keys` with `IDEMPOTENCY_TTL_HOURS` (default `24h`).
+- **Replay:** Same key + identical canonical JSON SHA-256 fingerprint → returns stored `201` body with `X-Idempotency-Replayed: true` and zero duplicate DB writes or `arq` jobs.
+- **Conflict:** Same key + different payload, or concurrent in-progress request → `409 Conflict`.
+
+### Sliding-Window Rate Limiting (`Redis ZSET`)
+- **Buckets:** `auth` (`POST /auth/login`, `/auth/register`, per IP), `orders` (`POST /orders`, `/subscriptions`, per JWT `sub` or IP), `webhooks` (`POST /webhooks/upi`, per IP).
+- **Headers:** `X-RateLimit-Limit` and `X-RateLimit-Remaining` on matched routes; `429 Too Many Requests` (`{"code": "RATE_LIMIT_EXCEEDED", ...}`) with `Retry-After` when exceeded.
+- **Resilience:** Fails open with a warning log on transient Redis errors.
+
+---
+
+## 3. Privacy Redaction & Storage Isolation Contracts
 
 ### Doorstep Address Redaction (`INT-004`)
 
@@ -61,7 +81,7 @@
 
 ---
 
-## 3. UPI Webhook Security Contract (`POST /api/v1/webhooks/upi`)
+## 4. UPI Webhook Security Contract (`POST /api/v1/webhooks/upi`)
 
 1. **Signature Verification & Parsing (`PaymentProvider.verify_and_parse_webhook`):**
    - Reads `X-Webhook-Signature` or `X-Razorpay-Signature` (missing → `401`).
