@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.audit import record_audit
 from app.core.database import get_db
-from app.core.security import hash_password, require_roles
+from app.core.security import hash_password, require_roles, revoke_all_user_refresh_tokens
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import (
     DeferredJob,
@@ -388,7 +388,7 @@ async def update_user_status(
     admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: AsyncSession = Depends(get_db),
 ):
-    """FR-083: Cascade suspension to kitchen (auto-cancelling pre-pickup orders) or active delivery runs."""
+    """FR-083: Cascade suspension to refresh tokens, kitchen (auto-cancelling pre-pickup orders), or active delivery runs."""
     if user_id == admin.id and body.status != AccountStatus.ACTIVE:
         raise HTTPException(status_code=400, detail="Admin cannot suspend or deactivate their own account")
 
@@ -403,6 +403,10 @@ async def update_user_status(
     deferred_jobs: list[DeferredJob] = []
     refund_ids: list[str] = []
     now = datetime.now(UTC)
+
+    if body.status != AccountStatus.ACTIVE:
+        revoked_tokens = await revoke_all_user_refresh_tokens(db, user_id=target.id, now=now)
+        audit_details["revoked_refresh_tokens"] = revoked_tokens
 
     if target.role == UserRole.DELIVERY and body.status != AccountStatus.ACTIVE:
         profile = (

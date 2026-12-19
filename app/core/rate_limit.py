@@ -34,7 +34,13 @@ def match_rate_limit_rule(method: str, path: str, cfg: Settings) -> RateLimitRul
     if method.upper() != "POST":
         return None
     clean = path.rstrip("/") or "/"
-    if clean in ("/api/v1/auth/login", "/api/v1/auth/register"):
+    if clean in (
+        "/api/v1/auth/login",
+        "/api/v1/auth/register",
+        "/api/v1/auth/otp/request",
+        "/api/v1/auth/otp/verify",
+        "/api/v1/auth/refresh",
+    ):
         return RateLimitRule(
             bucket="auth",
             limit=cfg.rate_limit_auth_per_minute,

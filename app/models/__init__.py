@@ -1,4 +1,5 @@
 from app.models.audit import AuditLog
+from app.models.auth import OtpChallenge, OtpPurpose, RefreshToken
 from app.models.delivery import (
     DeliveryAssignment,
     DeliveryOffer,
@@ -95,11 +96,14 @@ __all__ = [
     "OrderItem",
     "OrderStatus",
     "OrderType",
+    "OtpChallenge",
+    "OtpPurpose",
     "Payment",
     "PaymentMethod",
     "PaymentStatus",
     "PayoutStatus",
     "PlatformConfig",
+    "RefreshToken",
     "Refund",
     "RefundStatus",
     "Review",
