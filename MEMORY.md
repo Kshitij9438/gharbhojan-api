@@ -1,7 +1,7 @@
 # MEMORY.md — Project Knowledge & Persistent Context
 
 > **Purpose:** Durable snapshot of `gharbhojan-api` architecture, domain state, current milestone, provider integrations, perimeter hardening, and operational invariants so any engineer or AI agent can onboard in under two minutes without re-reading the entire codebase.  
-> **Last Updated:** 2026-12-18 (Post-Track 2 — Perimeter Hardening merged on `main` @ `899f763`)
+> **Last Updated:** 2026-12-19 (Post-Track 3 — Pilot SRS Features merged on `main` @ `37b4bd7`)
 
 ---
 
@@ -26,12 +26,12 @@
 | API Framework | FastAPI `0.3.0` (`app/main.py` via `create_app()`) | 13 routers mounted under `/api/v1`; `GET /health` checks Postgres + Redis; `perimeter_middleware` handles `X-Request-ID`, rate limiting, security headers, and JSON request logging. |
 | HTTP Client | `httpx` | Runtime async HTTP client for Razorpay, Expo Push, Google Routes, and OSRM adapters. |
 | Database & ORM | PostgreSQL 16 + SQLAlchemy 2.x Async (`asyncpg`) | Pool pre-ping enabled; row-level locks (`FOR UPDATE`) on critical paths (no external HTTP calls under row locks). |
-| Migrations | Alembic (`alembic/versions/`) | Linear chain (16 revisions); current head: `b8c9d0e1f2a3` (Track 2 `idempotency_keys`). |
-| Background Jobs & Cron | Redis 7 + `arq` (`app/workers/tasks.py`) | 11 worker tasks + 1-minute safety-net/outbox cron (`sweep_overdue_timers`) with exponential backoff (`30s → 2m → 10m → 30m`) and expired `idempotency_keys` cleanup. |
+| Migrations | Alembic (`alembic/versions/`) | Linear chain (16 revisions); current head: `b8c9d0e1f2a3` (Track 3 required no schema migration). |
+| Background Jobs & Cron | Redis 7 + `arq` (`app/workers/tasks.py`) | 12 worker tasks + 1-minute safety-net/outbox cron (`sweep_overdue_timers`) with exponential backoff (`30s → 2m → 10m → 30m`), upcoming meal reminders, and expired `idempotency_keys` cleanup. |
 | Validation & Config | Pydantic v2 + `pydantic-settings` | Env loaded from `.env` (`.env.example` committed); live provider credentials and production `CORS_ORIGINS` fail-fast validated at startup. |
 | Auth & Passwords | PyJWT (`HS256`) + `pwdlib[argon2]` | Bearer JWT; inactive/suspended users rejected on login (`403`) and every request (`401`). |
-| Quality & CI Gates | GitHub Actions (`.github/workflows/ci.yml`), `ruff`, `mypy`, `bandit`, `pip-audit` | All static, security, migration round-trip, and integration gates pass across **58 source files**. |
-| Test Suite | `pytest` + `pytest-asyncio` + `httpx` | **45 passing integration tests** against real Postgres (`gharbhojan_test`) upgraded via Alembic `head` + in-memory `FakeArqPool` & `FakeRedis`. |
+| Quality & CI Gates | GitHub Actions (`.github/workflows/ci.yml`), `ruff`, `mypy`, `bandit`, `pip-audit` | All static, security, migration round-trip, and integration gates pass across **59 source files**. |
+| Test Suite | `pytest` + `pytest-asyncio` + `httpx` | **49 passing integration tests** against real Postgres (`gharbhojan_test`) upgraded via Alembic `head` + in-memory `FakeArqPool` & `FakeRedis`. |
 
 ---
 
@@ -43,12 +43,12 @@
 | `auth.py` | `/auth` | Customer/kitchen registration (`409` on duplicate phone/email), login (`403` for non-active accounts), `/me` profile & notification preferences, customer address CRUD (`POST`/`GET`/`PATCH`/`DELETE`). |
 | `admin.py` | `/admin` | Operational dashboard (locality/date filters), `PlatformConfig` read/update (including `max_subscription_pause_days`), locality CRUD (`409` on duplicate city/name), staff/rider provisioning & status cascade, audited document viewer (with short-lived signed `download_url`), doc review, application decision, FSSAI compliance review queue & update, kitchen suspend/reinstate (auto-cancelling & refunding pre-pickup in-flight orders), audit logs. |
 | `kitchen.py` | `/kitchen` | Draft application (checked against locality center/radius), doc upload (restricted to `draft`/`correction_required`; requires `valid_until` on `fssai_licence`), submit, `/me`, storefront profile edit, ops config (fail-closed hours/days and validated meal slots), menu CRUD & availability toggle. |
-| `customer.py` | `/customer` | Location-first kitchen discovery (offline Haversine distance, radius filter, FSSAI filter, IST daily capacity hiding, rolling-window visibility penalty demotion, search/filters) & menu view. |
-| `orders.py` | `/orders` | Checkout quote (`POST /orders/quote` with routed distance, `estimated_travel_mins`, `routing_provider`), idempotent order placement (`Idempotency-Key` supported; computes external route *before* locking `Kitchen`), role-scoped listing/detail (`INT-004` redaction), order refunds, pre-accept customer cancel, kitchen accept/reject/prepare/delay/ready/cancel (active + FSSAI guarded on accept/prepare/ready; capped refunds on cancel), UPI/COD payment selection (returns `checkout_payload` via `PaymentProvider`). |
+| `customer.py` | `/customer` | Location-first kitchen discovery (offline Haversine distance, radius filter, FSSAI filter, IST daily capacity hiding counting both orders and undispatched subscription meals, rolling-window visibility penalty demotion, search/filters) & menu view. |
+| `orders.py` | `/orders` | Checkout quote (`POST /orders/quote` with routed distance, `estimated_travel_mins`, `routing_provider`, combined daily capacity check), idempotent order placement (`Idempotency-Key` supported; computes external route *before* locking `Kitchen`), role-scoped listing/detail (`INT-004` redaction), live rider tracking & ETA (`GET /{id}/tracking` during active delivery legs), order refunds, pre-accept customer cancel, kitchen accept/reject/prepare/delay/ready/cancel (active + FSSAI guarded on accept/prepare/ready; capped refunds on cancel), UPI/COD payment selection (returns `checkout_payload` via `PaymentProvider`). |
 | `webhooks.py` | `/webhooks` | Provider-verified (`X-Webhook-Signature` or `X-Razorpay-Signature`), amount-checked, idempotent `/upi` callbacks for one-time orders, full-plan subscriptions, and per-meal fulfilments, including auto-refund on late/conflicting payments. |
-| `delivery.py` | `/delivery` | Partner online/offline toggle (triggers post-commit waiting-order dispatch), pending offers list/accept/reject, pickup, complete (posts earned ledger credit), undeliverable report, `/me`, `/active`. |
+| `delivery.py` | `/delivery` | Partner online/offline toggle (triggers post-commit waiting-order dispatch), live GPS ping (`POST /location`), pending offers list/accept/reject, pickup, complete (posts earned ledger credit), undeliverable report, `/me`, `/active`. |
 | `support.py` | `/operations` | Undeliverable fault attribution (`customer` credits kitchen; `kitchen`/`delivery_partner`/`platform` issue capped refunds), post-delivery/post-attribution dispute refunds (`POST /orders/{id}/dispute-refund`, blocked on unattributed undeliverable orders and capped per order/meal), manual partner assignment, force-cancel (blocked on `undeliverable`; credits kitchen on ordinary paid orders when `issue_refund=false`), kitchen reliability incidents. |
-| `subscriptions.py` | `/subscriptions` | Daily (1d) and monthly (20–31d) plans with validated meal slots/days, kitchen fulfilment list, idempotent subscribe (`Idempotency-Key` supported; capacity includes `paused`; returns `checkout_payload`), payment retry, customer `/mine`, per-meal UPI/COD payment with expiry (`checkout_payload`), manual dispatch (requires `kitchen.is_open`), refunds, pause/resume (tracks `paused_at`, blocks empty pause with `409`, enforces `max_subscription_pause_days`, extends elapsed days), skip-next (immediate capped refund), cancel (pro-rata refund). |
+| `subscriptions.py` | `/subscriptions` | Daily (1d) and monthly (20–31d) plans with create/edit/soft-deactivate (`POST`/`PATCH`/`DELETE /plans`) and validated meal slots/days, kitchen fulfilment list, idempotent subscribe (`Idempotency-Key` supported; capacity includes `paused`; returns `checkout_payload`), payment retry, customer `/mine`, per-meal UPI/COD payment with expiry (`checkout_payload`), manual dispatch (requires `kitchen.is_open`), refunds, pause/resume (tracks `paused_at`, blocks empty pause with `409`, enforces `max_subscription_pause_days`, extends elapsed days), skip-next (immediate capped refund), cancel (pro-rata refund). |
 | `trust.py` | `/reviews`, `/support` | Delivered-order-only customer reviews (no kitchen replies), support tickets with public & staff-only internal notes, audited support case search by phone or `order_code`. |
 | `ledger.py` | `/ledger` | Kitchen earnings summary (positive completed order count, gross sales, commission, adjustments, isolated `refund_reversal:` reversals, platform fees, pending vs settled balances), admin platform-fee charge, manual adjustments, payout settlement (`409` on duplicate `provider_reference`). |
 | `notifications.py` | `/notifications` | Push device token registration/list/deactivation, persistent notification inbox, mark-read & read-all. |
@@ -70,6 +70,7 @@
 - `__init__.py` — Env-driven cached factories (`get_*_provider()`) and runtime/test override hooks (`set_providers()`, `reset_providers()`).
 
 ### Domain Modules (`app/domain/`)
+- `capacity.py` — `count_kitchen_daily_load()` combining non-cancelled/non-rejected `Order` rows and undispatched `SubscriptionFulfilment` rows (`order_id IS NULL`) per IST `service_date` (`FR-017`).
 - `config.py` — `get_or_create_platform_config()` guarantees flushed defaults on fresh DBs.
 - `geo.py` — IST clock helpers, Haversine distance, FSSAI validity, fail-closed `operating_hours` parser/validator, meal-slot taxonomy/clock validator (`validate_meal_slot`/`validate_meal_slots`), slot matching, default slot serving times (`Breakfast 08:00`, `Lunch 12:30`, `Snacks 16:30`, `Dinner 19:30` IST), and lead-time dispatch window check.
 - `order_machine.py` — Authoritative order state transitions, 2-min acceptance / 5-min UPI window checks, COD eligibility rules, and pre-paid subscription fast-path on `kitchen_accept`.
@@ -93,18 +94,19 @@
 
 ---
 
-## 5. Current State: Live-Ready Perimeter vs. Remaining Backlog
+## 5. Current State: Live-Ready Pilot Baseline vs. Remaining Backlog
 
-### Implemented & Verified (45/45 Tests Passing, CI Green)
-- End-to-end one-time order lifecycle (immediate, scheduled, pre-order), routed checkout quotes, server timers, payment gate, COD rules, customer-fault & no-refund force-cancel accounting, suspension in-flight cancellation, and privacy redaction.
-- End-to-end daily/monthly subscriptions (`full_plan` & `per_meal`), validated taxonomy/clocked meal slots, slot-windowed auto-dispatch, `is_open`-gated manual dispatch, manual-accept mode, bounded pause (`max_subscription_pause_days`) with empty-pause guard and expiry auto-cancel/refund, immediate skip refunds, earned-on-delivery kitchen ledger, legacy upfront credit migration, and failed-order reconciliation.
+### Implemented & Verified (49/49 Tests Passing, CI Green)
+- End-to-end one-time order lifecycle (immediate, scheduled, pre-order), routed checkout quotes, server timers, payment gate, COD rules, customer-fault & no-refund force-cancel accounting, suspension in-flight cancellation, privacy redaction, and live rider location/ETA tracking.
+- End-to-end daily/monthly subscriptions (`full_plan` & `per_meal`), plan edit/soft-deactivate, validated taxonomy/clocked meal slots, combined daily capacity enforcement (`FR-017`), deduplicated upcoming-meal reminders (`FR-056`), slot-windowed auto-dispatch, `is_open`-gated manual dispatch, manual-accept mode, bounded pause (`max_subscription_pause_days`) with empty-pause guard and expiry auto-cancel/refund, immediate skip refunds, earned-on-delivery kitchen ledger, legacy upfront credit migration, and failed-order reconciliation.
 - Kitchen onboarding, audited document verification with signed download URLs, authoritative FSSAI expiry enforcement & compliance review queue, rolling-window reliability penalties, owner/kitchen/partner suspension cascades, support tickets/search, capped dispute refunds, payout settlements, and GitHub Actions CI (`ruff`, `mypy`, `bandit`, `pip-audit`, Alembic round-trip, `pytest`).
 - **Track 1 Live Provider Adapters (`ADR-009`):** Env-driven `Protocol` adapters for Razorpay, Expo Push, S3 SigV4 (R2/S3/MinIO), and Google Routes / OSRM (with 2s Haversine fallback).
 - **Track 2 Production Perimeter Hardening (`ADR-011`):** Durable Postgres `Idempotency-Key` on `POST /orders` & `POST /subscriptions` (with cron TTL purge), Redis `ZSET` sliding-window rate limiting (`auth`/`orders`/`webhooks`, fail-open on Redis error), env-driven `CORS_ORIGINS` & production `/docs` toggle, baseline security headers, and structured JSON logging with `X-Request-ID`.
+- **Track 3 Pilot SRS Features (`ADR-012`):** Subscription meals counted in kitchen `daily_capacity` without double-counting (`FR-017`), subscription plan edit & soft-deactivate (`FR-052`), preference-respecting upcoming-meal reminders (`FR-056`), and live rider GPS ping + active-delivery tracking/ETA (`FR-063`).
 
 ### Remaining Backlog (Ordered by Priority)
 1. **Staging & Production Deploy Prep:** Multi-stage `uv` production `Dockerfile`, `.dockerignore`, separate API (`uvicorn`) and `arq` worker entrypoints, Railway/Render deployment configuration, and daily payment-gateway reconciliation job.
-2. **Track 3 — Remaining Pilot SRS Features:** Subscription meals counting toward kitchen `daily_capacity` (`FR-017`), subscription plan edit/deactivate (`FR-052`), upcoming-meal reminders (`FR-056`), live rider location & ETA (`FR-063`), phone OTP & refresh/revocation tokens (`OQ-013`), review photo moderation (`FR-074`), date-specific menu publication (`FR-019`), and effective-dated rate rules / recurring kitchen platform fee plans (`FR-081`, `FR-086`).
+2. **Post-Pilot Enhancements:** Phone OTP & refresh/revocation tokens (`OQ-013`), review photo moderation (`FR-074`), date-specific menu publication (`FR-019`), rider payout ledger & COD cash reconciliation (`OQ-009`), and effective-dated rate rules / recurring kitchen platform fee plans (`FR-081`, `FR-086`).
 
 ---
 
