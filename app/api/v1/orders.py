@@ -13,6 +13,7 @@ from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.idempotency import claim_idempotency_key, complete_idempotency_record
 from app.core.security import get_current_user, require_roles
+from app.domain.capacity import count_kitchen_daily_load
 from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import (
     DeferredJob,
@@ -53,6 +54,7 @@ from app.models import (
     CustomerAddress,
     DeliveryAssignment,
     DeliveryOffer,
+    DeliveryPartnerProfile,
     FulfilmentStatus,
     Kitchen,
     KitchenApplicationStatus,
@@ -229,15 +231,7 @@ async def quote_order(
     if straight_dist > float(locality.service_radius_km):
         raise HTTPException(status_code=400, detail="Delivery address is outside this kitchen's serviceable area")
 
-    day_count = (
-        await db.execute(
-            select(func.count(Order.id)).where(
-                Order.kitchen_id == kitchen.id,
-                Order.service_date == service_date,
-                Order.status.notin_([OrderStatus.REJECTED, OrderStatus.CANCELLED]),
-            )
-        )
-    ).scalar_one()
+    day_count = await count_kitchen_daily_load(db, kitchen_id=kitchen.id, service_date=service_date)
     if day_count >= kitchen.daily_capacity:
         raise HTTPException(
             status_code=400,
@@ -450,15 +444,7 @@ async def place_order(
 
     # 4. Check IST service_date daily capacity under kitchen row lock (FR-017)
     now = utcnow()
-    day_count = (
-        await db.execute(
-            select(func.count(Order.id)).where(
-                Order.kitchen_id == kitchen.id,
-                Order.service_date == service_date,
-                Order.status.notin_([OrderStatus.REJECTED, OrderStatus.CANCELLED]),
-            )
-        )
-    ).scalar_one()
+    day_count = await count_kitchen_daily_load(db, kitchen_id=kitchen.id, service_date=service_date)
     if day_count >= kitchen.daily_capacity:
         raise HTTPException(
             status_code=400,
@@ -687,6 +673,100 @@ async def get_order(
         await db.commit()
 
     return result
+
+
+@router.get("/{order_id}/tracking")
+async def get_order_tracking(
+    order_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """FR-063: Live rider coordinates and routed ETA strictly during active delivery legs."""
+    order = await _load_order(db, order_id)
+    if user.role == UserRole.KITCHEN:
+        raise HTTPException(status_code=403, detail="Kitchen accounts cannot access live rider tracking")
+    if user.role == UserRole.CUSTOMER and order.customer_id != user.id:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    if order.status not in (OrderStatus.PARTNER_ASSIGNED, OrderStatus.PICKED_UP):
+        return {
+            "order_id": str(order.id),
+            "status": order.status.value,
+            "tracking_active": False,
+            "rider_lat": None,
+            "rider_lng": None,
+            "distance_remaining_km": None,
+            "eta_mins": None,
+            "routing_provider": None,
+            "updated_at": None,
+        }
+
+    row = (
+        await db.execute(
+            select(DeliveryAssignment, DeliveryPartnerProfile)
+            .join(DeliveryPartnerProfile, DeliveryAssignment.partner_id == DeliveryPartnerProfile.user_id)
+            .where(
+                DeliveryAssignment.order_id == order.id,
+                DeliveryAssignment.delivered_at.is_(None),
+                DeliveryAssignment.failed_at.is_(None),
+            )
+        )
+    ).first()
+    if not row:
+        return {
+            "order_id": str(order.id),
+            "status": order.status.value,
+            "tracking_active": False,
+            "rider_lat": None,
+            "rider_lng": None,
+            "distance_remaining_km": None,
+            "eta_mins": None,
+            "routing_provider": None,
+            "updated_at": None,
+        }
+
+    assignment, profile = row
+    if user.role == UserRole.DELIVERY and assignment.partner_id != user.id:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    dest_lat: float | None = None
+    dest_lng: float | None = None
+    if order.status == OrderStatus.PARTNER_ASSIGNED:
+        kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
+        dest_lat = float(kitchen.latitude)
+        dest_lng = float(kitchen.longitude)
+    else:
+        lat_raw = order.delivery_address_snapshot.get("lat")
+        lng_raw = order.delivery_address_snapshot.get("lng")
+        if lat_raw is not None and lng_raw is not None:
+            dest_lat = float(lat_raw)
+            dest_lng = float(lng_raw)
+
+    distance_remaining_km: str | None = None
+    eta_mins: int | None = None
+    routing_provider: str | None = None
+    if dest_lat is not None and dest_lng is not None:
+        route = await get_routing_provider().compute_route(
+            origin_lat=float(profile.current_lat),
+            origin_lng=float(profile.current_lng),
+            dest_lat=dest_lat,
+            dest_lng=dest_lng,
+        )
+        distance_remaining_km = str(route.distance_km)
+        eta_mins = route.duration_mins
+        routing_provider = route.provider
+
+    return {
+        "order_id": str(order.id),
+        "status": order.status.value,
+        "tracking_active": True,
+        "rider_lat": str(profile.current_lat),
+        "rider_lng": str(profile.current_lng),
+        "distance_remaining_km": distance_remaining_km,
+        "eta_mins": eta_mins,
+        "routing_provider": routing_provider,
+        "updated_at": profile.updated_at.isoformat(),
+    }
 
 
 @router.get("/{order_id}/refunds", response_model=list[RefundOut])

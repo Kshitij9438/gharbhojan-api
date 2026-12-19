@@ -574,3 +574,24 @@ async def get_active_delivery(
         assigned_at=assignment.assigned_at,
         picked_up_at=assignment.picked_up_at,
     )
+@router.post("/location")
+async def ping_location(
+    current_lat: Decimal,
+    current_lng: Decimal,
+    partner: User = Depends(require_roles(UserRole.DELIVERY)),
+    db: AsyncSession = Depends(get_db),
+):
+    profile = (
+        await db.execute(select(DeliveryPartnerProfile).where(DeliveryPartnerProfile.user_id == partner.id))
+    ).scalar_one_or_none()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Delivery partner profile not found")
+
+    profile.current_lat = current_lat
+    profile.current_lng = current_lng
+    await db.commit()
+    return {
+        "partner_id": str(partner.id),
+        "current_lat": str(profile.current_lat),
+        "current_lng": str(profile.current_lng),
+    }

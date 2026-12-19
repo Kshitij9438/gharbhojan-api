@@ -581,6 +581,84 @@ async def process_refund(ctx, refund_id: str) -> str:
     return "completed"
 
 
+async def send_upcoming_meal_reminders(ctx, *, now_ist: datetime | None = None) -> int:
+    """FR-056: Send one reminder per scheduled subscription meal inside the IST lead window."""
+    current_ist = now_ist or ist_now()
+    today_ist = current_ist.date()
+    current_time_ist = current_ist.time()
+    sent = 0
+    notif_ids: list[str] = []
+
+    async with AsyncSessionLocal() as db:
+        cfg = await get_or_create_platform_config(db)
+        rows = (
+            await db.execute(
+                select(SubscriptionFulfilment, CustomerSubscription, Kitchen)
+                .join(CustomerSubscription, SubscriptionFulfilment.subscription_id == CustomerSubscription.id)
+                .join(Kitchen, SubscriptionFulfilment.kitchen_id == Kitchen.id)
+                .where(
+                    SubscriptionFulfilment.scheduled_date == today_ist,
+                    SubscriptionFulfilment.status == FulfilmentStatus.SCHEDULED,
+                    SubscriptionFulfilment.order_id.is_(None),
+                    CustomerSubscription.status == SubscriptionStatus.ACTIVE,
+                    Kitchen.application_status == KitchenApplicationStatus.APPROVED,
+                    Kitchen.is_active.is_(True),
+                )
+            )
+        ).all()
+
+        for fulfilment, sub, kitchen in rows:
+            if not is_slot_ready_for_dispatch(
+                fulfilment.meal_slot,
+                current_time_ist,
+                lead_minutes=cfg.subscription_dispatch_lead_minutes,
+            ):
+                continue
+
+            already_sent = (
+                await db.execute(
+                    select(Notification.id).where(
+                        Notification.entity_type == "subscription_reminder",
+                        Notification.entity_id == str(fulfilment.id),
+                    )
+                )
+            ).scalars().first()
+            if already_sent:
+                continue
+
+            needs_payment = (
+                sub.payment_option == SubscriptionPaymentOption.PER_MEAL
+                and fulfilment.payment_status not in (PaymentStatus.PAID, PaymentStatus.COD_SELECTED)
+            )
+            body = (
+                f"Complete payment for your upcoming {fulfilment.meal_slot} meal from {kitchen.name} "
+                f"({sub.plan_title_snapshot})."
+                if needs_payment
+                else f"{kitchen.name} will be preparing your {fulfilment.meal_slot} meal "
+                f"({sub.plan_title_snapshot}) for {today_ist.isoformat()}."
+            )
+            notif = await create_notification(
+                db,
+                user_id=sub.customer_id,
+                category=NotificationCategory.SUBSCRIPTION,
+                title=f"Upcoming {fulfilment.meal_slot} meal today",
+                body=body,
+                entity_type="subscription_reminder",
+                entity_id=str(fulfilment.id),
+                is_transactional=False,
+            )
+            if notif.push_eligible:
+                notif_ids.append(str(notif.id))
+            sent += 1
+
+        await db.commit()
+
+    if ctx.get("redis"):
+        for nid in notif_ids:
+            await ctx["redis"].enqueue_job("deliver_push_notification", nid)
+    return sent
+
+
 async def auto_dispatch_due_fulfilments(ctx, *, now_ist: datetime | None = None) -> int:
     """Dispatch today's paid meals ONLY inside the slot lead window when kitchen is open & within operating hours."""
     current_ist = now_ist or ist_now()
@@ -896,8 +974,8 @@ async def expire_paused_subscriptions(ctx, *, now_utc: datetime | None = None) -
 async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict[str, int]:
     """
     NFR-004 & Postgres-as-outbox: Periodic safety net for overdue timers, waiting dispatch,
-    slot-windowed auto-dispatch, missed meals, stale paused subscriptions, expired idempotency
-    keys, and orphaned outbox items.
+    upcoming meal reminders, slot-windowed auto-dispatch, missed meals, stale paused
+    subscriptions, expired idempotency keys, and orphaned outbox items.
     """
     now = datetime.now(UTC)
     outbox_cutoff = now - timedelta(seconds=outbox_min_age_seconds)
@@ -996,6 +1074,7 @@ async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict
         "unpaid_subscriptions": 0,
         "unpaid_fulfilments": 0,
         "waiting_orders_dispatched": 0,
+        "upcoming_meal_reminders_sent": 0,
         "auto_dispatched_fulfilments": 0,
         "missed_fulfilments": 0,
         "expired_paused_subscriptions": 0,
@@ -1040,6 +1119,7 @@ async def sweep_overdue_timers(ctx, *, outbox_min_age_seconds: int = 15) -> dict
             if n.push_eligible:
                 await ctx["redis"].enqueue_job("deliver_push_notification", str(n.id))
 
+    counts["upcoming_meal_reminders_sent"] = await send_upcoming_meal_reminders(ctx)
     counts["auto_dispatched_fulfilments"] = await auto_dispatch_due_fulfilments(ctx)
     counts["missed_fulfilments"] = await resolve_missed_fulfilments(ctx)
     counts["expired_paused_subscriptions"] = await expire_paused_subscriptions(ctx)
@@ -1065,6 +1145,7 @@ class WorkerSettings:
         expire_delivery_offer,
         process_refund,
         deliver_push_notification,
+        send_upcoming_meal_reminders,
         auto_dispatch_due_fulfilments,
         resolve_missed_fulfilments,
         expire_paused_subscriptions,

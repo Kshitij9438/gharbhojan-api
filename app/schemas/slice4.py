@@ -73,7 +73,43 @@ class SubscriptionPlanOut(ORMBase):
     is_active: bool
     is_veg: bool = True
 
+class SubscriptionPlanUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=3, max_length=160)
+    description: str | None = None
+    slots: list[str] | None = Field(default=None, min_length=1)
+    eligible_days: list[str] | None = Field(default=None, min_length=1)
+    price: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
+    per_meal_price: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
+    capacity: int | None = Field(default=None, ge=1, le=200)
+    sample_menu: list[str] | None = None
+    is_active: bool | None = None
+    is_veg: bool | None = None
 
+    @model_validator(mode="after")
+    def validate_updates(self):
+        non_nullable = (
+            "title",
+            "description",
+            "slots",
+            "eligible_days",
+            "price",
+            "per_meal_price",
+            "capacity",
+            "sample_menu",
+            "is_active",
+            "is_veg",
+        )
+        for fname in non_nullable:
+            if fname in self.model_fields_set and getattr(self, fname) is None:
+                raise ValueError(f"'{fname}' cannot be null")
+        if self.eligible_days is not None:
+            invalid_days = [d for d in self.eligible_days if d not in VALID_WEEKDAYS]
+            if invalid_days:
+                raise ValueError(f"Invalid eligible_days: {invalid_days}. Use Mon..Sun")
+            self.eligible_days = list(dict.fromkeys(self.eligible_days))
+        if self.slots is not None:
+            self.slots = validate_meal_slots(self.slots)
+        return self
 class SubscribeRequest(BaseModel):
     plan_id: uuid.UUID
     address_id: uuid.UUID
