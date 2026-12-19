@@ -271,12 +271,12 @@ async def test_live_rider_location_ping_and_order_tracking_eta(client, seed_base
     assert t0["tracking_active"] is False and t0["rider_lat"] is None and t0["eta_mins"] is None
 
     # Advance order to partner_assigned
-    await client.post(f"/orders/{order_id}/kitchen/accept", headers=kit_h)
     ref = (
         await client.post(f"/orders/{order_id}/payment/select", headers=cust_h, json={"method": "upi"})
     ).json()["provider_reference"]
     raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": order["total_amount"]})
     await client.post("/webhooks/upi", content=raw, headers=h)
+    await client.post(f"/orders/{order_id}/kitchen/accept", headers=kit_h)
     await client.post(f"/orders/{order_id}/kitchen/prepare", headers=kit_h)
     await client.post(f"/orders/{order_id}/kitchen/ready", headers=kit_h)
     offer = (await client.get("/delivery/offers", headers=dp_h)).json()[0]

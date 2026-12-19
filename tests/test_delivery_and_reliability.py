@@ -15,7 +15,6 @@ async def _make_ready_order(client, seed_base, payment_method: str = "upi") -> d
             },
         )
     ).json()
-    await client.post(f"/orders/{order['id']}/kitchen/accept", headers=kit_h)
     sel = (
         await client.post(
             f"/orders/{order['id']}/payment/select",
@@ -28,6 +27,7 @@ async def _make_ready_order(client, seed_base, payment_method: str = "upi") -> d
             {"provider_reference": sel["provider_reference"], "status": "succeeded", "amount": order["total_amount"]}
         )
         await client.post("/webhooks/upi", content=raw, headers=h)
+    await client.post(f"/orders/{order['id']}/kitchen/accept", headers=kit_h)
     await client.post(f"/orders/{order['id']}/kitchen/prepare", headers=kit_h)
     await client.post(f"/orders/{order['id']}/kitchen/ready", headers=kit_h)
     return order
@@ -100,6 +100,17 @@ async def test_kitchen_reliability_escalation_and_visibility_penalty(client, see
                 },
             )
         ).json()
+        ref = (
+            await client.post(
+                f"/orders/{o['id']}/payment/select",
+                headers=cust_h,
+                json={"method": "upi"},
+            )
+        ).json()["provider_reference"]
+        raw, h = sign_upi_webhook(
+            {"provider_reference": ref, "status": "succeeded", "amount": o["total_amount"]}
+        )
+        await client.post("/webhooks/upi", content=raw, headers=h)
         await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
         r = await client.post(
             f"/orders/{o['id']}/kitchen/cancel",

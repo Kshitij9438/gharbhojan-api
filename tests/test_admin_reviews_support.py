@@ -193,10 +193,10 @@ async def test_kitchen_crud_discovery_reviews_support_and_notifications(client, 
         await client.post("/reviews", headers=cust_h, json={"order_id": order["id"], "rating": 5, "comment": "Too early"})
     ).status_code == 403
 
-    await client.post(f"/orders/{order['id']}/kitchen/accept", headers=kit_h)
     ref = (await client.post(f"/orders/{order['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
     raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": order["total_amount"]})
     await client.post("/webhooks/upi", content=raw, headers=h)
+    await client.post(f"/orders/{order['id']}/kitchen/accept", headers=kit_h)
     await client.post(f"/orders/{order['id']}/kitchen/prepare", headers=kit_h)
     await client.post(f"/orders/{order['id']}/kitchen/ready", headers=kit_h)
     offer = (await client.get("/delivery/offers", headers=dp_h)).json()[0]

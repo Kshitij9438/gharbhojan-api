@@ -77,12 +77,12 @@ async def test_auth_suspended_login_dup_email_doc_guard_and_409_uniques(client, 
                 },
             )
         ).json()
-        await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
         ref = (
             await client.post(f"/orders/{o['id']}/payment/select", headers=cust_h, json={"method": "upi"})
         ).json()["provider_reference"]
         raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": o["total_amount"]})
         await client.post("/webhooks/upi", content=raw, headers=h)
+        await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
         await client.post(f"/orders/{o['id']}/kitchen/prepare", headers=kit_h)
         await client.post(f"/orders/{o['id']}/kitchen/ready", headers=kit_h)
         assert any(j["func"] == "expire_delivery_offer" for j in fake_arq.jobs)

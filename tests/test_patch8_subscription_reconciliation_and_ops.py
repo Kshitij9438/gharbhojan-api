@@ -194,10 +194,10 @@ async def test_operating_hours_validation_fail_closed_and_assignment_history_pre
             },
         )
     ).json()
-    await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
     ref = (await client.post(f"/orders/{o['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
     raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": o["total_amount"]})
     await client.post("/webhooks/upi", content=raw, headers=h)
+    await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
     await client.post(f"/orders/{o['id']}/kitchen/prepare", headers=kit_h)
     await client.post(f"/orders/{o['id']}/kitchen/ready", headers=kit_h)
     offer = (await client.get("/delivery/offers", headers=dp_h)).json()[0]

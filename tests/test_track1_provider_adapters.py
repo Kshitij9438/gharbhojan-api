@@ -97,8 +97,6 @@ async def test_razorpay_intent_webhook_and_refund_backoff_retry(client, seed_bas
             },
         )
     ).json()
-    await client.post(f"/orders/{order['id']}/kitchen/accept", headers=kit_h)
-
     sel = (
         await client.post(f"/orders/{order['id']}/payment/select", headers=cust_h, json={"method": "upi"})
     ).json()
@@ -125,7 +123,10 @@ async def test_razorpay_intent_webhook_and_refund_backoff_retry(client, seed_bas
         content=wh_body,
         headers={"Content-Type": "application/json", "X-Razorpay-Signature": sig},
     )
-    assert wh.status_code == 200 and wh.json()["order_status"] == "payment_confirmed"
+    assert wh.status_code == 200 and wh.json()["order_status"] == "waiting_acceptance"
+
+    acc = await client.post(f"/orders/{order['id']}/kitchen/accept", headers=kit_h)
+    assert acc.status_code == 200 and acc.json()["status"] == "payment_confirmed"
 
     # Cancel -> creates refund -> 1st attempt fails transiently (503) and schedules backoff
     await client.post(f"/orders/{order['id']}/kitchen/cancel", headers=kit_h, json={"reason": "Out of ingredients"})

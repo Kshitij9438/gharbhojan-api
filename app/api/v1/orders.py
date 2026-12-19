@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.audit import record_audit
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.idempotency import claim_idempotency_key, complete_idempotency_record
 from app.core.security import get_current_user, require_roles
@@ -522,33 +523,27 @@ async def place_order(
         delivery_fee=delivery_fee,
         commission_rate_snapshot=cfg.commission_rate,
         total_amount=total_amount,
-        status=OrderStatus.WAITING_ACCEPTANCE,
+        status=OrderStatus.PAYMENT_PENDING,
         payment_status=PaymentStatus.UNSELECTED,
-        acceptance_deadline_at=now + timedelta(seconds=cfg.kitchen_accept_seconds),
+        payment_deadline_at=now + timedelta(seconds=cfg.upi_payment_seconds),
+        acceptance_deadline_at=now + timedelta(seconds=cfg.upi_payment_seconds + cfg.kitchen_accept_seconds),
         prep_estimate_mins=max_prep,
         items=order_items,
         events=[
             OrderEvent(
-                status=OrderStatus.WAITING_ACCEPTANCE,
+                status=OrderStatus.PAYMENT_PENDING,
                 actor_id=customer.id,
                 actor_role=customer.role.value,
-                note=f"Order placed; waiting for kitchen acceptance ({cfg.kitchen_accept_seconds}s window)",
+                note=(
+                    f"Order created; complete payment (UPI or COD) within "
+                    f"{cfg.upi_payment_seconds}s to notify the kitchen"
+                ),
             )
         ],
     )
     db.add(order)
     await db.flush()
 
-    notif = await create_notification(
-        db,
-        user_id=kitchen.owner_id,
-        category=NotificationCategory.ORDER,
-        title=f"New order {order.order_code}",
-        body=f"Accept within {cfg.kitchen_accept_seconds}s.",
-        entity_type="order",
-        entity_id=str(order.id),
-        is_transactional=True,
-    )
     serialized = _serialize_order(await _load_order_full(db, order.id), customer.role)
     complete_idempotency_record(
         idem.record,
@@ -558,11 +553,10 @@ async def place_order(
     await db.commit()
 
     await request.app.state.arq.enqueue_job(
-        "expire_unaccepted_order",
+        "expire_unpaid_order",
         str(order.id),
-        _defer_by=timedelta(seconds=cfg.kitchen_accept_seconds),
+        _defer_by=timedelta(seconds=cfg.upi_payment_seconds),
     )
-    await enqueue_push_deliveries(request.app.state.arq, [notif])
 
     return serialized
 
@@ -591,7 +585,10 @@ async def list_orders(
         kitchen = (await db.execute(select(Kitchen).where(Kitchen.owner_id == user.id))).scalar_one_or_none()
         if not kitchen:
             return []
-        stmt = stmt.where(Order.kitchen_id == kitchen.id)
+        stmt = stmt.where(
+            Order.kitchen_id == kitchen.id,
+            Order.status != OrderStatus.PAYMENT_PENDING,
+        )
     elif user.role == UserRole.DELIVERY:
         has_accepted_assignment = True
         stmt = stmt.join(DeliveryAssignment, DeliveryAssignment.order_id == Order.id).where(
@@ -805,6 +802,7 @@ async def customer_cancel_order(
     if order.customer_id != customer.id:
         raise HTTPException(status_code=403, detail="Access denied")
 
+    was_sent_to_kitchen = order.status == OrderStatus.WAITING_ACCEPTANCE
     customer_cancel_before_acceptance(order, utcnow())
     _, sub_refund_id = await reconcile_failed_subscription_order(
         db,
@@ -813,6 +811,25 @@ async def customer_cancel_order(
         reason="Full refund — customer cancelled subscription meal before acceptance",
         issue_refund=True,
     )
+    paid_refund_id: str | None = sub_refund_id
+    if not paid_refund_id and order.payment_status == PaymentStatus.PAID:
+        paid_payment = (
+            await db.execute(
+                select(Payment)
+                .where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
+                .order_by(Payment.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        refund = Refund(
+            order_id=order.id,
+            payment_id=paid_payment.id if paid_payment else None,
+            amount=order.total_amount,
+            reason="Full refund — customer cancelled paid order before kitchen acceptance",
+        )
+        db.add(refund)
+        await db.flush()
+        paid_refund_id = str(refund.id)
     db.add(
         OrderEvent(
             order_id=order.id,
@@ -820,24 +837,29 @@ async def customer_cancel_order(
             actor_id=customer.id,
             actor_role=customer.role.value,
             note="Cancelled by customer before kitchen acceptance"
-            + (" (subscription refund initiated)" if sub_refund_id else ""),
+            + (" (refund initiated)" if paid_refund_id else ""),
         )
     )
-    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
-    notif = await create_notification(
-        db,
-        user_id=kitchen.owner_id,
-        category=NotificationCategory.ORDER,
-        title=f"Order {order.order_code} cancelled",
-        body="Customer cancelled the order before kitchen acceptance.",
-        entity_type="order",
-        entity_id=str(order.id),
-        is_transactional=True,
-    )
+    notifs: list[Notification] = []
+    if was_sent_to_kitchen:
+        kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
+        notifs.append(
+            await create_notification(
+                db,
+                user_id=kitchen.owner_id,
+                category=NotificationCategory.ORDER,
+                title=f"Order {order.order_code} cancelled",
+                body="Customer cancelled the order before kitchen acceptance.",
+                entity_type="order",
+                entity_id=str(order.id),
+                is_transactional=True,
+            )
+        )
     await db.commit()
-    if sub_refund_id:
-        await request.app.state.arq.enqueue_job("process_refund", sub_refund_id)
-    await enqueue_push_deliveries(request.app.state.arq, [notif])
+    if paid_refund_id:
+        await request.app.state.arq.enqueue_job("process_refund", paid_refund_id)
+    if notifs:
+        await enqueue_push_deliveries(request.app.state.arq, notifs)
     return _serialize_order(await _load_order_full(db, order.id), customer.role)
 
 
@@ -905,7 +927,7 @@ async def accept_order(
                 status=OrderStatus.PAYMENT_CONFIRMED,
                 actor_id=owner.id,
                 actor_role=owner.role.value,
-                note="Kitchen accepted pre-paid subscription meal; unlocked for preparation",
+                note="Kitchen accepted paid order; unlocked for preparation",
             )
         )
         notif = await create_notification(
@@ -913,7 +935,7 @@ async def accept_order(
             user_id=order.customer_id,
             category=NotificationCategory.ORDER,
             title=f"Order {order.order_code} accepted",
-            body="Kitchen accepted your subscription meal and can now begin preparation.",
+            body="Kitchen accepted your order and can now begin preparation.",
             entity_type="order",
             entity_id=str(order.id),
             is_transactional=True,
@@ -969,6 +991,25 @@ async def reject_order(
         reason=f"Kitchen rejected subscription meal: {body.reason}",
         issue_refund=True,
     )
+    refund_id: str | None = sub_refund_id
+    if not refund_id and order.payment_status == PaymentStatus.PAID:
+        paid_payment = (
+            await db.execute(
+                select(Payment)
+                .where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
+                .order_by(Payment.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        refund = Refund(
+            order_id=order.id,
+            payment_id=paid_payment.id if paid_payment else None,
+            amount=order.total_amount,
+            reason=f"Auto-refund: kitchen rejected paid order ({body.reason})",
+        )
+        db.add(refund)
+        await db.flush()
+        refund_id = str(refund.id)
     db.add(
         OrderEvent(
             order_id=order.id,
@@ -976,7 +1017,7 @@ async def reject_order(
             actor_id=owner.id,
             actor_role=owner.role.value,
             note=f"Rejected by kitchen: {body.reason}"
-            + (" (subscription refund initiated)" if sub_refund_id else ""),
+            + (" (refund initiated)" if refund_id else ""),
         )
     )
     notif = await create_notification(
@@ -985,14 +1026,14 @@ async def reject_order(
         category=NotificationCategory.ORDER,
         title=f"Order {order.order_code} declined",
         body=f"Kitchen declined your order: {body.reason}"
-        + (" Full refund initiated." if sub_refund_id else ""),
+        + (" Full refund initiated." if refund_id else ""),
         entity_type="order",
         entity_id=str(order.id),
         is_transactional=True,
     )
     await db.commit()
-    if sub_refund_id:
-        await request.app.state.arq.enqueue_job("process_refund", sub_refund_id)
+    if refund_id:
+        await request.app.state.arq.enqueue_job("process_refund", refund_id)
     await enqueue_push_deliveries(request.app.state.arq, [notif])
     return _serialize_order(await _load_order_full(db, order.id), owner.role)
 
@@ -1047,7 +1088,23 @@ async def select_payment_method(
 
         order.payment_method = PaymentMethod.COD
         order.payment_status = PaymentStatus.COD_SELECTED
-        order.status = OrderStatus.PAYMENT_CONFIRMED
+        order.payment_deadline_at = None
+        if order.accepted_at is None:
+            order.status = OrderStatus.WAITING_ACCEPTANCE
+            order.acceptance_deadline_at = now + timedelta(seconds=cfg.kitchen_accept_seconds)
+            event_note = (
+                f"Cash on Delivery confirmed; kitchen notified to accept within "
+                f"{cfg.kitchen_accept_seconds}s"
+            )
+            kitchen_title = f"New order {order.order_code} (COD)"
+            kitchen_body = (
+                f"Customer confirmed Cash on Delivery. Accept within {cfg.kitchen_accept_seconds}s."
+            )
+        else:
+            order.status = OrderStatus.PAYMENT_CONFIRMED
+            event_note = "Cash on Delivery selected; kitchen unlocked to start preparation"
+            kitchen_title = f"Order {order.order_code} confirmed (COD)"
+            kitchen_body = "Customer selected Cash on Delivery. You may begin preparation."
         db.add(
             Payment(
                 order_id=order.id,
@@ -1059,10 +1116,10 @@ async def select_payment_method(
         db.add(
             OrderEvent(
                 order_id=order.id,
-                status=OrderStatus.PAYMENT_CONFIRMED,
+                status=order.status,
                 actor_id=customer.id,
                 actor_role=customer.role.value,
-                note="Cash on Delivery selected; kitchen unlocked to start preparation",
+                note=event_note,
             )
         )
         kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
@@ -1070,15 +1127,17 @@ async def select_payment_method(
             await create_notification(
                 db,
                 user_id=kitchen.owner_id,
-                category=NotificationCategory.PAYMENT,
-                title=f"Order {order.order_code} confirmed (COD)",
-                body="Customer selected Cash on Delivery. You may begin preparation.",
+                category=NotificationCategory.ORDER,
+                title=kitchen_title,
+                body=kitchen_body,
                 entity_type="order",
                 entity_id=str(order.id),
                 is_transactional=True,
             )
         )
+        enqueue_kitchen_timeout = order.status == OrderStatus.WAITING_ACCEPTANCE
     else:
+        enqueue_kitchen_timeout = False
         try:
             intent = await get_payment_provider().create_upi_intent(
                 reference_prefix="UPI_DEV",
@@ -1113,12 +1172,102 @@ async def select_payment_method(
         )
 
     await db.commit()
-    await enqueue_push_deliveries(request.app.state.arq, notifs)
+    if enqueue_kitchen_timeout:
+        await request.app.state.arq.enqueue_job(
+            "expire_unaccepted_order",
+            str(order.id),
+            _defer_by=timedelta(seconds=cfg.kitchen_accept_seconds),
+        )
+    if notifs:
+        await enqueue_push_deliveries(request.app.state.arq, notifs)
     return PaymentSelectResponse(
         order=_serialize_order(await _load_order_full(db, order.id), customer.role),
         provider_reference=provider_ref,
         checkout_payload=checkout_payload,
     )
+
+
+@router.post("/{order_id}/payment/dev-confirm", response_model=OrderOut)
+async def dev_confirm_upi_payment(
+    order_id: uuid.UUID,
+    request: Request,
+    customer: User = Depends(require_roles(UserRole.CUSTOMER)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Development-only helper to simulate UPI gateway verification when PAYMENT_PROVIDER=dev."""
+    if settings.app_env != "development" or settings.payment_provider != "dev":
+        raise HTTPException(status_code=404, detail="Not available outside development mode")
+
+    order = await _load_order(db, order_id, for_update=True)
+    if order.customer_id != customer.id:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    now = utcnow()
+    assert_payment_window_open(order, now)
+    payment = (
+        await db.execute(
+            select(Payment)
+            .where(
+                Payment.order_id == order.id,
+                Payment.method == PaymentMethod.UPI,
+                Payment.status == PaymentStatus.PENDING,
+            )
+            .order_by(Payment.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=409, detail="No pending UPI payment found for this order")
+
+    cfg = await get_or_create_platform_config(db)
+    payment.status = PaymentStatus.PAID
+    payment.verified_at = now
+    order.payment_status = PaymentStatus.PAID
+    order.payment_deadline_at = None
+    order.status = OrderStatus.WAITING_ACCEPTANCE
+    order.acceptance_deadline_at = now + timedelta(seconds=cfg.kitchen_accept_seconds)
+    db.add(
+        OrderEvent(
+            order_id=order.id,
+            status=OrderStatus.WAITING_ACCEPTANCE,
+            actor_role="payment_gateway",
+            note=(
+                f"UPI payment verified (ref: {payment.provider_reference}); "
+                f"kitchen notified ({cfg.kitchen_accept_seconds}s window)"
+            ),
+        )
+    )
+    kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
+    notifs = [
+        await create_notification(
+            db,
+            user_id=order.customer_id,
+            category=NotificationCategory.PAYMENT,
+            title=f"Payment confirmed for {order.order_code}",
+            body=f"UPI payment of ₹{payment.amount} verified. Sent to kitchen for acceptance.",
+            entity_type="order",
+            entity_id=str(order.id),
+            is_transactional=True,
+        ),
+        await create_notification(
+            db,
+            user_id=kitchen.owner_id,
+            category=NotificationCategory.ORDER,
+            title=f"New paid order {order.order_code}",
+            body=f"UPI payment verified. Accept within {cfg.kitchen_accept_seconds}s.",
+            entity_type="order",
+            entity_id=str(order.id),
+            is_transactional=True,
+        ),
+    ]
+    await db.commit()
+    await request.app.state.arq.enqueue_job(
+        "expire_unaccepted_order",
+        str(order.id),
+        _defer_by=timedelta(seconds=cfg.kitchen_accept_seconds),
+    )
+    await enqueue_push_deliveries(request.app.state.arq, notifs)
+    return _serialize_order(await _load_order_full(db, order.id), customer.role)
 
 
 @router.post("/{order_id}/kitchen/prepare", response_model=OrderOut)
