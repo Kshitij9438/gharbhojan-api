@@ -89,6 +89,23 @@ class PushProvider(Protocol):
 
 
 @dataclass(slots=True)
+class SmsDeliveryResult:
+    provider_reference: str
+    provider: str
+
+
+class SmsProvider(Protocol):
+    async def send_otp(
+        self,
+        *,
+        phone: str,
+        otp: str,
+        purpose: str,
+        ttl_minutes: int,
+    ) -> SmsDeliveryResult: ...
+
+
+@dataclass(slots=True)
 class PresignedUpload:
     file_key: str
     upload_url: str

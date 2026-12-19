@@ -29,6 +29,17 @@ class Settings(BaseSettings):
 
     idempotency_ttl_hours: int = Field(default=24, ge=1, le=168)
 
+    # --- Phone OTP & Refresh Tokens (Track 4 / OQ-013) ---
+    otp_ttl_seconds: int = Field(default=300, ge=60, le=900)
+    otp_cooldown_seconds: int = Field(default=30, ge=5, le=300)
+    otp_max_attempts: int = Field(default=5, ge=1, le=10)
+    refresh_token_expire_days: int = Field(default=30, ge=1, le=90)
+
+    sms_provider: Literal["dev", "msg91"] = "dev"
+    msg91_auth_key: str | None = None
+    msg91_template_id: str | None = None
+    msg91_sender_id: str = "GHARBH"
+
     # --- Payments (dev | razorpay) ---
     payment_provider: Literal["dev", "razorpay"] = "dev"
     razorpay_key_id: str | None = None
@@ -67,6 +78,8 @@ class Settings(BaseSettings):
 
     @field_validator(
         "enable_docs",
+        "msg91_auth_key",
+        "msg91_template_id",
         "razorpay_key_id",
         "razorpay_key_secret",
         "razorpay_webhook_secret",
@@ -92,6 +105,9 @@ class Settings(BaseSettings):
             raise ValueError(
                 "CORS_ORIGINS='*' is not permitted when APP_ENV=production and credentials are enabled"
             )
+        if self.sms_provider == "msg91":
+            if not (self.msg91_auth_key and self.msg91_template_id):
+                raise ValueError("SMS_PROVIDER=msg91 requires MSG91_AUTH_KEY and MSG91_TEMPLATE_ID")
         if self.payment_provider == "razorpay":
             if not (self.razorpay_key_id and self.razorpay_key_secret and self.razorpay_webhook_secret):
                 raise ValueError(

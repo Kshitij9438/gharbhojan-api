@@ -5,7 +5,7 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.domain.geo import WEEKDAY_NAMES, validate_meal_slots, validate_operating_hours
-from app.models import AccountStatus, DocumentType, FoodCategory, KitchenApplicationStatus, UserRole
+from app.models import AccountStatus, DocumentType, FoodCategory, KitchenApplicationStatus, OtpPurpose, UserRole
 
 
 class ORMBase(BaseModel):
@@ -26,12 +26,43 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class OtpRequest(BaseModel):
+    phone: str = Field(min_length=8, max_length=20)
+    purpose: OtpPurpose = OtpPurpose.LOGIN
+
+
+class OtpRequestResponse(BaseModel):
+    phone: str
+    purpose: OtpPurpose
+    expires_in: int
+    cooldown_seconds: int
+    provider: str
+
+
+class OtpVerifyRequest(BaseModel):
+    phone: str = Field(min_length=8, max_length=20)
+    otp: str = Field(pattern=r"^\d{6}$")
+    purpose: OtpPurpose = OtpPurpose.LOGIN
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    email: str | None = None
+    role: UserRole = UserRole.CUSTOMER
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str = Field(min_length=16, max_length=256)
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str = Field(min_length=16, max_length=256)
+
+
 class UserOut(ORMBase):
     id: uuid.UUID
     role: UserRole
     status: AccountStatus = AccountStatus.ACTIVE
     full_name: str
     phone: str
+    phone_verified_at: datetime | None = None
     email: str | None
     notifications_enabled: bool = True
     subscription_reminders: bool = True
@@ -39,6 +70,7 @@ class UserOut(ORMBase):
 
 class TokenResponse(BaseModel):
     access_token: str
+    refresh_token: str | None = None
     token_type: str = "bearer"  # noqa: S105
     user: UserOut
 

@@ -11,6 +11,8 @@ from app.integrations.base import (
     RefundResult,
     RouteEstimate,
     RoutingProvider,
+    SmsDeliveryResult,
+    SmsProvider,
     StorageProvider,
     WebhookAuthError,
     WebhookEvent,
@@ -24,10 +26,12 @@ from app.integrations.routing import (
     HaversineRoutingProvider,
     OsrmRoutingProvider,
 )
+from app.integrations.sms import DevSmsProvider, Msg91SmsProvider
 from app.integrations.storage import DevStorageProvider, S3SigV4StorageProvider
 
 _payment_override: PaymentProvider | None = None
 _push_override: PushProvider | None = None
+_sms_override: SmsProvider | None = None
 _storage_override: StorageProvider | None = None
 _routing_override: RoutingProvider | None = None
 
@@ -50,6 +54,19 @@ def _default_push_provider() -> PushProvider:
     if settings.push_provider == "expo":
         return ExpoPushProvider(access_token=settings.expo_access_token)
     return DevPushProvider()
+
+
+@lru_cache(maxsize=1)
+def _default_sms_provider() -> SmsProvider:
+    if settings.sms_provider == "msg91":
+        if not (settings.msg91_auth_key and settings.msg91_template_id):
+            raise RuntimeError("MSG91 credentials are not configured")
+        return Msg91SmsProvider(
+            auth_key=settings.msg91_auth_key,
+            template_id=settings.msg91_template_id,
+            sender_id=settings.msg91_sender_id,
+        )
+    return DevSmsProvider()
 
 
 @lru_cache(maxsize=1)
@@ -105,6 +122,10 @@ def get_push_provider() -> PushProvider:
     return _push_override if _push_override is not None else _default_push_provider()
 
 
+def get_sms_provider() -> SmsProvider:
+    return _sms_override if _sms_override is not None else _default_sms_provider()
+
+
 def get_storage_provider() -> StorageProvider:
     return _storage_override if _storage_override is not None else _default_storage_provider()
 
@@ -117,15 +138,18 @@ def set_providers(
     *,
     payment: PaymentProvider | None = None,
     push: PushProvider | None = None,
+    sms: SmsProvider | None = None,
     storage: StorageProvider | None = None,
     routing: RoutingProvider | None = None,
 ) -> None:
     """Test/runtime hook to inject custom provider adapters across routers and workers."""
-    global _payment_override, _push_override, _storage_override, _routing_override
+    global _payment_override, _push_override, _sms_override, _storage_override, _routing_override
     if payment is not None:
         _payment_override = payment
     if push is not None:
         _push_override = push
+    if sms is not None:
+        _sms_override = sms
     if storage is not None:
         _storage_override = storage
     if routing is not None:
@@ -134,13 +158,15 @@ def set_providers(
 
 def reset_providers() -> None:
     """Clear provider overrides and cached defaults."""
-    global _payment_override, _push_override, _storage_override, _routing_override
+    global _payment_override, _push_override, _sms_override, _storage_override, _routing_override
     _payment_override = None
     _push_override = None
+    _sms_override = None
     _storage_override = None
     _routing_override = None
     _default_payment_provider.cache_clear()
     _default_push_provider.cache_clear()
+    _default_sms_provider.cache_clear()
     _default_storage_provider.cache_clear()
     _default_routing_provider.cache_clear()
 
@@ -148,11 +174,13 @@ def reset_providers() -> None:
 __all__ = [
     "DevPaymentProvider",
     "DevPushProvider",
+    "DevSmsProvider",
     "DevStorageProvider",
     "ExpoPushProvider",
     "FallbackRoutingProvider",
     "GoogleRoutesProvider",
     "HaversineRoutingProvider",
+    "Msg91SmsProvider",
     "OsrmRoutingProvider",
     "PaymentIntentResult",
     "PaymentProvider",
@@ -165,6 +193,8 @@ __all__ = [
     "RouteEstimate",
     "RoutingProvider",
     "S3SigV4StorageProvider",
+    "SmsDeliveryResult",
+    "SmsProvider",
     "StorageProvider",
     "WebhookAuthError",
     "WebhookEvent",
@@ -172,6 +202,7 @@ __all__ = [
     "get_payment_provider",
     "get_push_provider",
     "get_routing_provider",
+    "get_sms_provider",
     "get_storage_provider",
     "reset_providers",
     "set_providers",
