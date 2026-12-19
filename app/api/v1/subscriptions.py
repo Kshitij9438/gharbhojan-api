@@ -55,6 +55,7 @@ from app.schemas.slice4 import (
     SubscribeRequest,
     SubscriptionPlanCreate,
     SubscriptionPlanOut,
+    SubscriptionPlanUpdate,
 )
 
 router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
@@ -1115,3 +1116,72 @@ async def cancel_subscription(
     await enqueue_push_deliveries(request.app.state.arq, notifs)
 
     return _serialize_sub(await _load_sub(db, sub.id, customer.id), refund_initiated=bool(refund_ids))
+
+@router.patch("/plans/{plan_id}", response_model=SubscriptionPlanOut)
+async def update_subscription_plan(
+    plan_id: uuid.UUID,
+    body: SubscriptionPlanUpdate,
+    owner: User = Depends(require_roles(UserRole.KITCHEN)),
+    db: AsyncSession = Depends(get_db),
+):
+    kitchen = (await db.execute(select(Kitchen).where(Kitchen.owner_id == owner.id))).scalar_one_or_none()
+    if not kitchen:
+        raise HTTPException(status_code=404, detail="Kitchen profile not found")
+
+    plan = (
+        await db.execute(
+            select(SubscriptionPlan).where(
+                SubscriptionPlan.id == plan_id,
+                SubscriptionPlan.kitchen_id == kitchen.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not plan:
+        raise HTTPException(status_code=404, detail="Subscription plan not found")
+
+    updates = body.model_dump(exclude_unset=True)
+    if "slots" in updates:
+        invalid_slots = [s for s in updates["slots"] if s not in set(kitchen.meal_slots or [])]
+        if invalid_slots:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Plan slots {invalid_slots} are not supported by kitchen meal_slots {kitchen.meal_slots}",
+            )
+    if "eligible_days" in updates:
+        invalid_days = [d for d in updates["eligible_days"] if d not in set(kitchen.operating_days or [])]
+        if invalid_days:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Plan eligible_days {invalid_days} are outside kitchen operating_days {kitchen.operating_days}",
+            )
+
+    for field, value in updates.items():
+        setattr(plan, field, value)
+    await db.commit()
+    await db.refresh(plan)
+    return plan
+
+
+@router.delete("/plans/{plan_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def deactivate_subscription_plan(
+    plan_id: uuid.UUID,
+    owner: User = Depends(require_roles(UserRole.KITCHEN)),
+    db: AsyncSession = Depends(get_db),
+):
+    kitchen = (await db.execute(select(Kitchen).where(Kitchen.owner_id == owner.id))).scalar_one_or_none()
+    if not kitchen:
+        raise HTTPException(status_code=404, detail="Kitchen profile not found")
+
+    plan = (
+        await db.execute(
+            select(SubscriptionPlan).where(
+                SubscriptionPlan.id == plan_id,
+                SubscriptionPlan.kitchen_id == kitchen.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not plan:
+        raise HTTPException(status_code=404, detail="Subscription plan not found")
+
+    plan.is_active = False
+    await db.commit()

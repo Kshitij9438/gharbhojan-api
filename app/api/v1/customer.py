@@ -12,12 +12,16 @@ from app.domain.config import get_or_create_platform_config
 from app.domain.dispatch import get_penalized_kitchen_ids
 from app.domain.geo import haversine_km, is_fssai_valid, ist_today
 from app.models import (
+    CustomerSubscription,
+    FulfilmentStatus,
     Kitchen,
     KitchenApplicationStatus,
     Locality,
     MenuItem,
     Order,
     OrderStatus,
+    SubscriptionFulfilment,
+    SubscriptionStatus,
 )
 from app.schemas.slice1 import KitchenPublicOut, MenuItemOut
 
@@ -62,7 +66,7 @@ async def discover_kitchens(
     kitchens_list = [k for k, _ in valid_rows]
     kitchen_ids = [k.id for k in kitchens_list]
 
-    # FR-017: Exclude kitchens that have already hit daily_capacity for the target IST service_date
+    # FR-017: Exclude kitchens that have already hit daily_capacity (orders + undispatched subscription meals)
     target_date = service_date or ist_today()
     order_counts_rows = (
         await db.execute(
@@ -77,13 +81,30 @@ async def discover_kitchens(
     ).all()
     order_counts = {kid: int(cnt) for kid, cnt in order_counts_rows}
 
+    sub_counts_rows = (
+        await db.execute(
+            select(SubscriptionFulfilment.kitchen_id, func.count(SubscriptionFulfilment.id))
+            .join(CustomerSubscription, SubscriptionFulfilment.subscription_id == CustomerSubscription.id)
+            .where(
+                SubscriptionFulfilment.kitchen_id.in_(kitchen_ids),
+                SubscriptionFulfilment.scheduled_date == target_date,
+                SubscriptionFulfilment.order_id.is_(None),
+                SubscriptionFulfilment.status.in_([FulfilmentStatus.SCHEDULED, FulfilmentStatus.PAUSED]),
+                CustomerSubscription.status.in_([SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED]),
+            )
+            .group_by(SubscriptionFulfilment.kitchen_id)
+        )
+    ).all()
+    sub_counts = {kid: int(cnt) for kid, cnt in sub_counts_rows}
+
     # Bug 1: Always flush default PlatformConfig row before reading defaults
     cfg = await get_or_create_platform_config(db)
     penalized_ids = await get_penalized_kitchen_ids(db, kitchens_list, cfg)
 
     ranked: list[tuple[bool, Decimal, KitchenPublicOut]] = []
     for kitchen, locality in valid_rows:
-        if order_counts.get(kitchen.id, 0) >= kitchen.daily_capacity:
+        total_load = order_counts.get(kitchen.id, 0) + sub_counts.get(kitchen.id, 0)
+        if total_load >= kitchen.daily_capacity:
             continue
 
         dist = haversine_km(lat, lng, float(kitchen.latitude), float(kitchen.longitude))
