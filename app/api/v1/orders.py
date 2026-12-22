@@ -45,6 +45,7 @@ from app.domain.order_machine import (
     utcnow,
     validate_cod_eligibility,
 )
+from app.domain.refunds import create_capped_order_refund, expire_pending_payments
 from app.domain.subscriptions import (
     reconcile_failed_subscription_order,
     remaining_refundable_amount,
@@ -804,6 +805,10 @@ async def customer_cancel_order(
 
     was_sent_to_kitchen = order.status == OrderStatus.WAITING_ACCEPTANCE
     customer_cancel_before_acceptance(order, utcnow())
+
+    # Any in-flight UPI intent is no longer payable once the order is cancelled
+    await expire_pending_payments(db, order_id=order.id)
+
     _, sub_refund_id = await reconcile_failed_subscription_order(
         db,
         order=order,
@@ -813,23 +818,11 @@ async def customer_cancel_order(
     )
     paid_refund_id: str | None = sub_refund_id
     if not paid_refund_id and order.payment_status == PaymentStatus.PAID:
-        paid_payment = (
-            await db.execute(
-                select(Payment)
-                .where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
-                .order_by(Payment.created_at.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        refund = Refund(
-            order_id=order.id,
-            payment_id=paid_payment.id if paid_payment else None,
-            amount=order.total_amount,
+        paid_refund_id = await create_capped_order_refund(
+            db,
+            order=order,
             reason="Full refund — customer cancelled paid order before kitchen acceptance",
         )
-        db.add(refund)
-        await db.flush()
-        paid_refund_id = str(refund.id)
     db.add(
         OrderEvent(
             order_id=order.id,
@@ -993,23 +986,11 @@ async def reject_order(
     )
     refund_id: str | None = sub_refund_id
     if not refund_id and order.payment_status == PaymentStatus.PAID:
-        paid_payment = (
-            await db.execute(
-                select(Payment)
-                .where(Payment.order_id == order.id, Payment.status == PaymentStatus.PAID)
-                .order_by(Payment.created_at.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        refund = Refund(
-            order_id=order.id,
-            payment_id=paid_payment.id if paid_payment else None,
-            amount=order.total_amount,
+        refund_id = await create_capped_order_refund(
+            db,
+            order=order,
             reason=f"Auto-refund: kitchen rejected paid order ({body.reason})",
         )
-        db.add(refund)
-        await db.flush()
-        refund_id = str(refund.id)
     db.add(
         OrderEvent(
             order_id=order.id,
@@ -1430,13 +1411,7 @@ async def kitchen_cancel_after_accept(
                     await db.flush()
                     refund_id = str(refund.id)
         else:
-            pending_payments = (
-                await db.execute(
-                    select(Payment).where(Payment.order_id == order.id, Payment.status == PaymentStatus.PENDING)
-                )
-            ).scalars().all()
-            for p in pending_payments:
-                p.status = PaymentStatus.EXPIRED
+            await expire_pending_payments(db, order_id=order.id)
 
     refund_initiated = refund_id is not None
     db.add(
