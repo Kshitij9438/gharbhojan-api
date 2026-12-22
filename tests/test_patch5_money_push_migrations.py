@@ -186,6 +186,10 @@ async def test_config_delivery_payout_partner_offer_alert_and_push_tracking(clie
     await db_session.commit()
     assert opt_notif.delivery_status.value == "skipped" and opt_notif.push_eligible is False
 
+    ref = (await client.post(f"/orders/{order['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
+    raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": order["total_amount"]})
+    await client.post("/webhooks/upi", content=raw, headers=h)
+
     await fake_arq.run_immediate()
     kit_notifs = (await client.get("/notifications", headers=kit_h)).json()
     order_notif = next(n for n in kit_notifs if n["entity_id"] == order["id"])
@@ -194,9 +198,6 @@ async def test_config_delivery_payout_partner_offer_alert_and_push_tracking(clie
     assert order_notif["provider_reference"].startswith("PUSH_DEV_")
 
     await client.post(f"/orders/{order['id']}/kitchen/accept", headers=kit_h)
-    ref = (await client.post(f"/orders/{order['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
-    raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": order["total_amount"]})
-    await client.post("/webhooks/upi", content=raw, headers=h)
     await client.post(f"/orders/{order['id']}/kitchen/prepare", headers=kit_h)
     await client.post(f"/orders/{order['id']}/kitchen/ready", headers=kit_h)
 

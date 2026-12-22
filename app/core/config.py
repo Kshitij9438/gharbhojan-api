@@ -76,6 +76,17 @@ class Settings(BaseSettings):
             return self.enable_docs
         return self.app_env != "production"
 
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _normalize_database_url(cls, value: object) -> object:
+        if isinstance(value, str):
+            raw = value.strip()
+            if raw.startswith("postgres://"):
+                return "postgresql+asyncpg://" + raw.removeprefix("postgres://")
+            if raw.startswith("postgresql://"):
+                return "postgresql+asyncpg://" + raw.removeprefix("postgresql://")
+        return value
+
     @field_validator(
         "enable_docs",
         "msg91_auth_key",

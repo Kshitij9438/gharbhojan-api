@@ -157,10 +157,10 @@ async def test_owner_suspension_cascades_and_manual_assign_guards(client, seed_b
             },
         )
     ).json()
-    await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
     ref = (await client.post(f"/orders/{o['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
     raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": o["total_amount"]})
     await client.post("/webhooks/upi", content=raw, headers=h)
+    await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
     await client.post(f"/orders/{o['id']}/kitchen/prepare", headers=kit_h)
     await client.post(f"/orders/{o['id']}/kitchen/ready", headers=kit_h)
 
@@ -250,6 +250,9 @@ async def test_penalty_reset_on_reinstate_capacity_hiding_and_support_audit(clie
                 },
             )
         ).json()
+        ref = (await client.post(f"/orders/{o['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
+        raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": o["total_amount"]})
+        await client.post("/webhooks/upi", content=raw, headers=h)
         await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
         await client.post(f"/orders/{o['id']}/kitchen/cancel", headers=kit_h, json={"reason": f"Cancel {i}"})
         if i == 1:
@@ -274,6 +277,9 @@ async def test_penalty_reset_on_reinstate_capacity_hiding_and_support_audit(clie
             },
         )
     ).json()
+    ref_after = (await client.post(f"/orders/{o_after['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
+    raw_after, h_after = sign_upi_webhook({"provider_reference": ref_after, "status": "succeeded", "amount": o_after["total_amount"]})
+    await client.post("/webhooks/upi", content=raw_after, headers=h_after)
     await client.post(f"/orders/{o_after['id']}/kitchen/accept", headers=kit_h)
     await client.post(f"/orders/{o_after['id']}/kitchen/cancel", headers=kit_h, json={"reason": "Fresh incident"})
     latest_inc = (await client.get(f"/operations/kitchens/{kitchen_id}/incidents", headers=adm_h)).json()[0]
@@ -305,7 +311,7 @@ async def test_penalty_reset_on_reinstate_capacity_hiding_and_support_audit(clie
         f"/admin/dashboard?locality_id={seed_base['locality'].id}&date_from={today}&date_to={today}",
         headers=adm_h,
     )
-    assert dash.status_code == 200 and dash.json()["orders_by_status"].get("waiting_acceptance", 0) >= 1
+    assert dash.status_code == 200 and dash.json()["orders_by_status"].get("payment_pending", 0) >= 1
 
 
 async def test_cron_safety_net_sweeps_overdue_orders_and_subscriptions(client, seed_base, db_session, fake_arq):
@@ -314,7 +320,7 @@ async def test_cron_safety_net_sweeps_overdue_orders_and_subscriptions(client, s
     addr_id = str(seed_base["address"].id)
     item_id = str(seed_base["menu_item"].id)
 
-    # 1. Overdue waiting_acceptance order
+    # 1. Overdue waiting_acceptance order (paid first, then awaiting kitchen acceptance)
     o1 = (
         await client.post(
             "/orders",
@@ -322,8 +328,11 @@ async def test_cron_safety_net_sweeps_overdue_orders_and_subscriptions(client, s
             json={"kitchen_id": kitchen_id, "address_id": addr_id, "items": [{"menu_item_id": item_id, "quantity": 1}]},
         )
     ).json()
+    ref1 = (await client.post(f"/orders/{o1['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
+    raw1, h1 = sign_upi_webhook({"provider_reference": ref1, "status": "succeeded", "amount": o1["total_amount"]})
+    await client.post("/webhooks/upi", content=raw1, headers=h1)
 
-    # 2. Overdue payment_pending order
+    # 2. Overdue payment_pending order (created directly in payment_pending)
     o2 = (
         await client.post(
             "/orders",
@@ -331,7 +340,6 @@ async def test_cron_safety_net_sweeps_overdue_orders_and_subscriptions(client, s
             json={"kitchen_id": kitchen_id, "address_id": addr_id, "items": [{"menu_item_id": item_id, "quantity": 1}]},
         )
     ).json()
-    await client.post(f"/orders/{o2['id']}/kitchen/accept", headers=kit_h)
 
     # 3. Overdue pending_payment subscription
     plan = (
@@ -372,6 +380,10 @@ async def test_cron_safety_net_sweeps_overdue_orders_and_subscriptions(client, s
     assert swept["unaccepted_orders"] == 1
     assert swept["unpaid_orders"] == 1
     assert swept["unpaid_subscriptions"] == 1
+
+    await fake_arq.run_immediate()
+    o1_refunds = (await client.get(f"/orders/{o1['id']}/refunds", headers=cust_h)).json()
+    assert len(o1_refunds) == 1 and o1_refunds[0]["status"] == "completed"
 
     assert (await client.get(f"/orders/{o1['id']}", headers=cust_h)).json()["status"] == OrderStatus.REJECTED.value
     assert (await client.get(f"/orders/{o2['id']}", headers=cust_h)).json()["status"] == OrderStatus.CANCELLED.value

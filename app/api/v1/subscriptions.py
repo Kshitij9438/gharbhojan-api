@@ -1117,6 +1117,7 @@ async def cancel_subscription(
 
     return _serialize_sub(await _load_sub(db, sub.id, customer.id), refund_initiated=bool(refund_ids))
 
+
 @router.patch("/plans/{plan_id}", response_model=SubscriptionPlanOut)
 async def update_subscription_plan(
     plan_id: uuid.UUID,
@@ -1157,6 +1158,8 @@ async def update_subscription_plan(
 
     for field, value in updates.items():
         setattr(plan, field, value)
+    if "slots" in updates:
+        plan.total_meals = plan.duration_days * len(plan.slots)
     await db.commit()
     await db.refresh(plan)
     return plan

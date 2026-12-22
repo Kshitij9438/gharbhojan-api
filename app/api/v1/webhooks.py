@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import record_audit
 from app.core.database import get_db
+from app.domain.config import get_or_create_platform_config
 from app.domain.notifications import create_notification, enqueue_push_deliveries
 from app.integrations import WebhookAuthError, WebhookPayloadError, get_payment_provider
 from app.models import (
@@ -145,44 +146,99 @@ async def upi_payment_webhook(
             payment.status = PaymentStatus.PAID
             payment.verified_at = now
             order.payment_status = PaymentStatus.PAID
-            order.status = OrderStatus.PAYMENT_CONFIRMED
-            db.add(
-                OrderEvent(
-                    order_id=order.id,
-                    status=OrderStatus.PAYMENT_CONFIRMED,
-                    actor_role="payment_gateway",
-                    note=f"UPI payment verified (ref: {payment.provider_reference})",
-                )
-            )
+            order.payment_deadline_at = None
             kitchen = (await db.execute(select(Kitchen).where(Kitchen.id == order.kitchen_id))).scalar_one()
-            notifs.append(
-                await create_notification(
-                    db,
-                    user_id=order.customer_id,
-                    category=NotificationCategory.PAYMENT,
-                    title=f"Payment confirmed for {order.order_code}",
-                    body=f"UPI payment of ₹{payment.amount} verified. Kitchen can now begin preparation.",
-                    entity_type="order",
-                    entity_id=str(order.id),
-                    is_transactional=True,
+            cfg = await get_or_create_platform_config(db)
+            enqueue_kitchen_timeout = False
+
+            if order.accepted_at is None:
+                order.status = OrderStatus.WAITING_ACCEPTANCE
+                order.acceptance_deadline_at = now + timedelta(seconds=cfg.kitchen_accept_seconds)
+                enqueue_kitchen_timeout = True
+                db.add(
+                    OrderEvent(
+                        order_id=order.id,
+                        status=OrderStatus.WAITING_ACCEPTANCE,
+                        actor_role="payment_gateway",
+                        note=(
+                            f"UPI payment verified (ref: {payment.provider_reference}); "
+                            f"kitchen notified ({cfg.kitchen_accept_seconds}s window)"
+                        ),
+                    )
                 )
-            )
-            notifs.append(
-                await create_notification(
-                    db,
-                    user_id=kitchen.owner_id,
-                    category=NotificationCategory.PAYMENT,
-                    title=f"Payment verified for {order.order_code}",
-                    body="UPI payment confirmed. You may begin preparing the meal.",
-                    entity_type="order",
-                    entity_id=str(order.id),
-                    is_transactional=True,
+                notifs.append(
+                    await create_notification(
+                        db,
+                        user_id=order.customer_id,
+                        category=NotificationCategory.PAYMENT,
+                        title=f"Payment confirmed for {order.order_code}",
+                        body=f"UPI payment of ₹{payment.amount} verified. Sent to kitchen for acceptance.",
+                        entity_type="order",
+                        entity_id=str(order.id),
+                        is_transactional=True,
+                    )
                 )
-            )
+                notifs.append(
+                    await create_notification(
+                        db,
+                        user_id=kitchen.owner_id,
+                        category=NotificationCategory.ORDER,
+                        title=f"New paid order {order.order_code}",
+                        body=f"UPI payment verified. Accept within {cfg.kitchen_accept_seconds}s.",
+                        entity_type="order",
+                        entity_id=str(order.id),
+                        is_transactional=True,
+                    )
+                )
+            else:
+                order.status = OrderStatus.PAYMENT_CONFIRMED
+                db.add(
+                    OrderEvent(
+                        order_id=order.id,
+                        status=OrderStatus.PAYMENT_CONFIRMED,
+                        actor_role="payment_gateway",
+                        note=f"UPI payment verified (ref: {payment.provider_reference})",
+                    )
+                )
+                notifs.append(
+                    await create_notification(
+                        db,
+                        user_id=order.customer_id,
+                        category=NotificationCategory.PAYMENT,
+                        title=f"Payment confirmed for {order.order_code}",
+                        body=f"UPI payment of ₹{payment.amount} verified. Kitchen can now begin preparation.",
+                        entity_type="order",
+                        entity_id=str(order.id),
+                        is_transactional=True,
+                    )
+                )
+                notifs.append(
+                    await create_notification(
+                        db,
+                        user_id=kitchen.owner_id,
+                        category=NotificationCategory.PAYMENT,
+                        title=f"Payment verified for {order.order_code}",
+                        body="UPI payment confirmed. You may begin preparing the meal.",
+                        entity_type="order",
+                        entity_id=str(order.id),
+                        is_transactional=True,
+                    )
+                )
         else:
+            enqueue_kitchen_timeout = False
             payment.status = PaymentStatus.FAILED
             if order.status == OrderStatus.PAYMENT_PENDING:
-                order.payment_status = PaymentStatus.FAILED
+                other_pending = (
+                    await db.execute(
+                        select(Payment.id).where(
+                            Payment.order_id == order.id,
+                            Payment.status == PaymentStatus.PENDING,
+                            Payment.id != payment.id,
+                        )
+                    )
+                ).scalars().first()
+                if other_pending is None:
+                    order.payment_status = PaymentStatus.FAILED
             db.add(
                 OrderEvent(
                     order_id=order.id,
@@ -205,6 +261,12 @@ async def upi_payment_webhook(
             )
 
         await db.commit()
+        if enqueue_kitchen_timeout:
+            await request.app.state.arq.enqueue_job(
+                "expire_unaccepted_order",
+                str(order.id),
+                _defer_by=timedelta(seconds=cfg.kitchen_accept_seconds),
+            )
         await enqueue_push_deliveries(request.app.state.arq, notifs)
         return {
             "status": "processed",

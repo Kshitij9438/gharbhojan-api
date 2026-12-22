@@ -17,8 +17,8 @@ def utcnow() -> datetime:
 
 
 def customer_cancel_before_acceptance(order: Order, now: datetime) -> None:
-    # FR-066 & FR-067: Allowed only before kitchen acceptance
-    if order.status != OrderStatus.WAITING_ACCEPTANCE:
+    # FR-066 & FR-067: Allowed only before kitchen acceptance (including unpaid payment_pending orders)
+    if order.status not in (OrderStatus.PAYMENT_PENDING, OrderStatus.WAITING_ACCEPTANCE):
         raise DomainRuleError(
             "CANCEL_NOT_ALLOWED",
             "Customer cancellation is only permitted before kitchen acceptance.",
@@ -123,7 +123,7 @@ def kitchen_cancel_post_acceptance(order: Order, reason: str) -> bool:
         OrderStatus.PAYMENT_PENDING,
         OrderStatus.PAYMENT_CONFIRMED,
         OrderStatus.PREPARING,
-    ):
+    ) or (order.status == OrderStatus.PAYMENT_PENDING and order.accepted_at is None):
         raise DomainRuleError("INVALID_STATE", f"Kitchen cannot cancel order in state '{order.status}'")
     order.status = OrderStatus.CANCELLED
     order.failure_reason = f"Cancelled by kitchen: {reason}"

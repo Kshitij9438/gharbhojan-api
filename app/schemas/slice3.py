@@ -13,8 +13,8 @@ class ORMBase(BaseModel):
 
 class PartnerAvailabilityUpdate(BaseModel):
     is_online: bool
-    current_lat: Decimal | None = None
-    current_lng: Decimal | None = None
+    current_lat: Decimal | None = Field(default=None, ge=Decimal("-90"), le=Decimal("90"))
+    current_lng: Decimal | None = Field(default=None, ge=Decimal("-180"), le=Decimal("180"))
 
 
 class DeliveryOfferOut(ORMBase):

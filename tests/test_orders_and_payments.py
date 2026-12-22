@@ -26,7 +26,7 @@ async def test_order_lifecycle_payment_gate_hmac_and_privacy(client, seed_base, 
     c_id = r.json()["id"]
     assert (await client.post(f"/orders/{c_id}/cancel", headers=cust_h)).json()["status"] == "cancelled"
 
-    # Place main order -> waiting_acceptance
+    # Place main order -> payment_pending
     r = await client.post(
         "/orders",
         headers=cust_h,
@@ -37,24 +37,23 @@ async def test_order_lifecycle_payment_gate_hmac_and_privacy(client, seed_base, 
     order_id = order["id"]
     assert "line1" in order["delivery_address_snapshot"]
 
-    # INT-004 (Bug 7): Kitchen cannot see customer line1, landmark, lat, or lng
-    kit_view = (await client.get(f"/orders/{order_id}", headers=kit_h)).json()
-    snap = kit_view["delivery_address_snapshot"]
-    assert set(snap.keys()) == {"area", "city", "pincode"}
-
-    # Kitchen accepts -> payment_pending; post-accept cancel & prep before payment blocked
-    assert (await client.post(f"/orders/{order_id}/kitchen/accept", headers=kit_h)).json()["status"] == "payment_pending"
-    assert (await client.post(f"/orders/{order_id}/cancel", headers=cust_h)).status_code == 409
+    # Payment-first flow: order starts in payment_pending; kitchen cannot see it or get notified until paid
+    assert order["status"] == "payment_pending"
+    assert (await client.get(f"/orders/{order_id}", headers=kit_h)).status_code == 404
+    assert order_id not in [o["id"] for o in (await client.get("/orders", headers=kit_h)).json()]
+    assert (await client.get("/notifications", headers=kit_h)).json() == []
+    assert (await client.post(f"/orders/{order_id}/kitchen/accept", headers=kit_h)).status_code == 409
     assert (await client.post(f"/orders/{order_id}/kitchen/prepare", headers=kit_h)).status_code == 409
 
     # FR-095: First-order COD blocked
     cod_r = await client.post(f"/orders/{order_id}/payment/select", headers=cust_h, json={"method": "cod"})
     assert cod_r.status_code == 400 and cod_r.json()["code"] == "COD_NEW_CUSTOMER_BLOCKED"
 
-    # UPI intent created
+    # UPI intent created (still payment_pending, kitchen still not notified)
     upi_r = await client.post(f"/orders/{order_id}/payment/select", headers=cust_h, json={"method": "upi"})
     ref = upi_r.json()["provider_reference"]
     assert upi_r.json()["order"]["status"] == "payment_pending"
+    assert (await client.get("/notifications", headers=kit_h)).json() == []
 
     # Bug 6: Bad HMAC rejected (401); wrong amount rejected (422)
     raw, bad_h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": order["total_amount"]}, secret="wrong-secret-value")
@@ -63,14 +62,27 @@ async def test_order_lifecycle_payment_gate_hmac_and_privacy(client, seed_base, 
     raw_amt, amt_h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": "1.00"})
     assert (await client.post("/webhooks/upi", content=raw_amt, headers=amt_h)).status_code == 422
 
-    # Valid webhook confirms payment + duplicate is idempotent
+    # Valid webhook confirms payment -> waiting_acceptance & notifies kitchen; duplicate is idempotent
     raw_ok, ok_h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": order["total_amount"]})
     wh1 = await client.post("/webhooks/upi", content=raw_ok, headers=ok_h)
-    assert wh1.status_code == 200 and wh1.json()["order_status"] == "payment_confirmed"
+    assert wh1.status_code == 200 and wh1.json()["order_status"] == "waiting_acceptance"
+
+    # INT-004 (Bug 7): Kitchen can now view the paid order, with customer doorstep fields redacted
+    kit_view = (await client.get(f"/orders/{order_id}", headers=kit_h)).json()
+    snap = kit_view["delivery_address_snapshot"]
+    assert set(snap.keys()) == {"area", "city", "pincode"}
+
     wh2 = await client.post("/webhooks/upi", content=raw_ok, headers=ok_h)
     assert wh2.status_code == 200 and wh2.json()["status"] == "already_processed"
+    kit_notifs = (await client.get("/notifications", headers=kit_h)).json()
+    assert any(n["entity_id"] == order_id for n in kit_notifs)
+    assert order_id in [o["id"] for o in (await client.get("/orders", headers=kit_h)).json()]
 
-    # Prep -> Ready
+    # Kitchen accepts paid order -> payment_confirmed; post-accept customer cancel blocked (409)
+    assert (await client.post(f"/orders/{order_id}/kitchen/accept", headers=kit_h)).json()["status"] == "payment_confirmed"
+    assert (await client.post(f"/orders/{order_id}/cancel", headers=cust_h)).status_code == 409
+
+    # Prep -> Ready (delivery notified only after ready)
     assert (await client.post(f"/orders/{order_id}/kitchen/prepare", headers=kit_h)).json()["status"] == "preparing"
     assert (await client.post(f"/orders/{order_id}/kitchen/ready", headers=kit_h)).json()["status"] == "ready_for_pickup"
 
@@ -92,10 +104,10 @@ async def test_late_conflicting_upi_auto_refunds_and_completes(client, seed_base
             json={"kitchen_id": kitchen_id, "address_id": addr_id, "items": [{"menu_item_id": item_id, "quantity": 1}]},
         )
     ).json()
-    await client.post(f"/orders/{o1['id']}/kitchen/accept", headers=kit_h)
     ref1 = (await client.post(f"/orders/{o1['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
     raw, h = sign_upi_webhook({"provider_reference": ref1, "status": "succeeded", "amount": o1["total_amount"]})
     await client.post("/webhooks/upi", content=raw, headers=h)
+    await client.post(f"/orders/{o1['id']}/kitchen/accept", headers=kit_h)
     await client.post(f"/orders/{o1['id']}/kitchen/prepare", headers=kit_h)
     await client.post(f"/orders/{o1['id']}/kitchen/ready", headers=kit_h)
     offer = (await client.get("/delivery/offers", headers=dp_h)).json()[0]
@@ -111,10 +123,9 @@ async def test_late_conflicting_upi_auto_refunds_and_completes(client, seed_base
             json={"kitchen_id": kitchen_id, "address_id": addr_id, "items": [{"menu_item_id": item_id, "quantity": 1}]},
         )
     ).json()
-    await client.post(f"/orders/{o2['id']}/kitchen/accept", headers=kit_h)
     upi_ref = (await client.post(f"/orders/{o2['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
     cod_r = await client.post(f"/orders/{o2['id']}/payment/select", headers=cust_h, json={"method": "cod"})
-    assert cod_r.status_code == 200 and cod_r.json()["order"]["status"] == "payment_confirmed"
+    assert cod_r.status_code == 200 and cod_r.json()["order"]["status"] == "waiting_acceptance"
 
     raw_late, h_late = sign_upi_webhook({"provider_reference": upi_ref, "status": "succeeded", "amount": o2["total_amount"]})
     late_r = await client.post("/webhooks/upi", content=raw_late, headers=h_late)
@@ -201,17 +212,22 @@ async def test_ist_service_date_capacity_and_timeout_workers(client, seed_base, 
     assert r3.status_code == 201
     order3_id = r3.json()["id"]
 
-    # Force acceptance deadline in past -> worker auto-rejects & records KitchenIncident
+    # Pay order1 so it moves to waiting_acceptance, then force acceptance deadline in past
+    ref1 = (await client.post(f"/orders/{order1_id}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
+    raw1, h1 = sign_upi_webhook({"provider_reference": ref1, "status": "succeeded", "amount": r1.json()["total_amount"]})
+    await client.post("/webhooks/upi", content=raw1, headers=h1)
     ord1 = (await db_session.execute(select(Order).where(Order.id == uuid.UUID(order1_id)))).scalar_one()
     ord1.acceptance_deadline_at = datetime.now(UTC) - timedelta(seconds=5)
     await db_session.commit()
 
     assert await expire_unaccepted_order({"redis": fake_arq}, order1_id) == "rejected"
+    await fake_arq.run_immediate()
+    r1_refunds = (await client.get(f"/orders/{order1_id}/refunds", headers=cust_h)).json()
+    assert len(r1_refunds) == 1 and r1_refunds[0]["status"] == "completed"
     incidents = (await db_session.execute(select(KitchenIncident))).scalars().all()
     assert len(incidents) == 1 and incidents[0].incident_type.value == "acceptance_timeout"
 
-    # Accept order3, force payment deadline in past -> worker auto-cancels
-    await client.post(f"/orders/{order3_id}/kitchen/accept", headers=kit_h)
+    # order3 starts in payment_pending -> force payment deadline in past -> worker auto-cancels
     ord3 = (await db_session.execute(select(Order).where(Order.id == uuid.UUID(order3_id)))).scalar_one()
     ord3.payment_deadline_at = datetime.now(UTC) - timedelta(seconds=5)
     await db_session.commit()

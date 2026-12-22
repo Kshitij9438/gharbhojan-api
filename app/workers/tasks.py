@@ -29,6 +29,7 @@ from app.domain.geo import (
     ist_today,
 )
 from app.domain.notifications import create_notification
+from app.domain.refunds import create_capped_order_refund, expire_pending_payments
 from app.domain.subscriptions import (
     cancel_subscription_and_queue_refunds,
     materialize_fulfilment_order,
@@ -166,7 +167,7 @@ async def deliver_push_notification(ctx, notification_id: str) -> str:
 
 
 async def expire_unaccepted_order(ctx, order_id: str) -> str:
-    """FR-037 & FR-097: Auto-reject after 2 minutes; reconcile subscription orders without penalizing kitchen."""
+    """FR-037 & FR-097: Auto-reject after 2 minutes; refund paid orders & reconcile subscriptions without penalizing kitchen."""
     now = datetime.now(UTC)
     notifs: list[Notification] = []
     refund_ids: list[str] = []
@@ -183,22 +184,30 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
 
         order.status = OrderStatus.REJECTED
         order.failure_reason = "Auto-rejected: kitchen did not respond within 2 minutes"
-        is_sub_order, sub_refund_id = await reconcile_failed_subscription_order(
+        await expire_pending_payments(db, order_id=order.id)
+
+        is_sub_order, refund_id = await reconcile_failed_subscription_order(
             db,
             order=order,
             target_status=FulfilmentStatus.MISSED,
             reason="Auto-refund: kitchen did not respond to subscription meal within 2 minutes",
             issue_refund=True,
         )
-        if sub_refund_id:
-            refund_ids.append(sub_refund_id)
+        if not is_sub_order and order.payment_status == PaymentStatus.PAID:
+            refund_id = await create_capped_order_refund(
+                db,
+                order=order,
+                reason="Auto-refund: kitchen did not respond within 2 minutes",
+            )
+        if refund_id:
+            refund_ids.append(refund_id)
 
         db.add(
             OrderEvent(
                 order_id=order.id,
                 status=OrderStatus.REJECTED,
                 actor_role="system",
-                note=order.failure_reason + (" (subscription refund initiated)" if sub_refund_id else ""),
+                note=order.failure_reason + (" (full refund initiated)" if refund_id else ""),
             )
         )
         if not is_sub_order:
@@ -220,7 +229,7 @@ async def expire_unaccepted_order(ctx, order_id: str) -> str:
                 title=f"Order {order.order_code} expired",
                 body=(
                     "The kitchen did not respond within 2 minutes. "
-                    + ("Full refund initiated." if sub_refund_id else "No payment was taken.")
+                    + ("Full refund initiated." if refund_id else "No payment was taken.")
                 ),
                 entity_type="order",
                 entity_id=str(order.id),
@@ -256,6 +265,7 @@ async def expire_unpaid_order(ctx, order_id: str) -> str:
         order.status = OrderStatus.CANCELLED
         order.payment_status = PaymentStatus.EXPIRED
         order.failure_reason = "Auto-cancelled: 5-minute payment window expired"
+        await expire_pending_payments(db, order_id=order.id)
         db.add(
             OrderEvent(
                 order_id=order.id,

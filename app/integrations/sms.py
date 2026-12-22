@@ -31,9 +31,21 @@ class DevSmsProvider:
         purpose: str,
         ttl_minutes: int,
     ) -> SmsDeliveryResult:
+        from app.core.config import settings
+
         self.last_otps[phone] = otp
         ref = f"SMS_DEV_{secrets.token_hex(6).upper()}"
-        logger.info("dev_sms_otp_dispatched phone=%s purpose=%s ref=%s", phone, purpose, ref)
+        if settings.app_env == "development":
+            print(f"[DEV OTP] phone={phone} purpose={purpose} otp={otp}", flush=True)
+            logger.info(
+                "dev_sms_otp_dispatched phone=%s purpose=%s otp=%s ref=%s",
+                phone,
+                purpose,
+                otp,
+                ref,
+            )
+        else:
+            logger.info("dev_sms_otp_dispatched phone=%s purpose=%s ref=%s", phone, purpose, ref)
         return SmsDeliveryResult(provider_reference=ref, provider="dev")
 
 

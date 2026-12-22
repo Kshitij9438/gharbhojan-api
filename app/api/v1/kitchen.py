@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import require_roles
 from app.domain.geo import haversine_km
@@ -117,7 +118,21 @@ async def attach_document(
             detail=f"Cannot attach documents to application in status '{app_record.status.value}'",
         )
 
-    doc = VerificationDocument(application_id=app_record.id, **body.model_dump())
+    file_key = body.file_key.strip().lstrip("/")
+    if not file_key or ".." in file_key.split("/") or "\\" in file_key:
+        raise HTTPException(status_code=422, detail="Invalid document file_key")
+    owner_prefix = f"private/verification/{user.id}/"
+    if file_key.startswith("private/verification/") and not file_key.startswith(owner_prefix):
+        raise HTTPException(status_code=403, detail="Cannot reference another user's verification document")
+    if settings.storage_provider == "s3" and not file_key.startswith(owner_prefix):
+        raise HTTPException(
+            status_code=403,
+            detail="file_key must come from POST /api/v1/uploads/presign for your account",
+        )
+
+    payload = body.model_dump()
+    payload["file_key"] = file_key
+    doc = VerificationDocument(application_id=app_record.id, **payload)
     db.add(doc)
     await db.commit()
     return {"id": str(doc.id), "doc_type": doc.doc_type.value, "status": doc.verification_status.value}

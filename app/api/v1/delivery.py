@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -574,10 +574,12 @@ async def get_active_delivery(
         assigned_at=assignment.assigned_at,
         picked_up_at=assignment.picked_up_at,
     )
+
+
 @router.post("/location")
 async def ping_location(
-    current_lat: Decimal,
-    current_lng: Decimal,
+    current_lat: float = Query(..., ge=-90.0, le=90.0),
+    current_lng: float = Query(..., ge=-180.0, le=180.0),
     partner: User = Depends(require_roles(UserRole.DELIVERY)),
     db: AsyncSession = Depends(get_db),
 ):
@@ -587,8 +589,8 @@ async def ping_location(
     if not profile:
         raise HTTPException(status_code=404, detail="Delivery partner profile not found")
 
-    profile.current_lat = current_lat
-    profile.current_lng = current_lng
+    profile.current_lat = Decimal(str(current_lat))
+    profile.current_lng = Decimal(str(current_lng))
     await db.commit()
     return {
         "partner_id": str(partner.id),

@@ -250,10 +250,10 @@ async def test_rider_privacy_retried_offer_view_outbox_sweep_quote_dispute_and_n
             json={"kitchen_id": kitchen_id, "address_id": addr_id, "items": [{"menu_item_id": item_id, "quantity": 1}]},
         )
     ).json()
-    await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
     ref = (await client.post(f"/orders/{o['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
     raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": o["total_amount"]})
     await client.post("/webhooks/upi", content=raw, headers=h)
+    await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
     await client.post(f"/orders/{o['id']}/kitchen/prepare", headers=kit_h)
     await client.post(f"/orders/{o['id']}/kitchen/ready", headers=kit_h)
 

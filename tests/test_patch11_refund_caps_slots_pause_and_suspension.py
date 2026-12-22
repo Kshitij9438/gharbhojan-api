@@ -41,12 +41,12 @@ async def _place_and_pay_order(client, seed_base) -> dict:
             },
         )
     ).json()
-    await client.post(f"/orders/{order['id']}/kitchen/accept", headers=kit_h)
     ref = (
         await client.post(f"/orders/{order['id']}/payment/select", headers=cust_h, json={"method": "upi"})
     ).json()["provider_reference"]
     raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": order["total_amount"]})
     await client.post("/webhooks/upi", content=raw, headers=h)
+    await client.post(f"/orders/{order['id']}/kitchen/accept", headers=kit_h)
     return order
 
 

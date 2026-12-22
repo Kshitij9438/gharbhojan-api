@@ -159,10 +159,10 @@ async def test_force_cancel_undeliverable_blocked_partner_suspension_mid_deliver
             },
         )
     ).json()
-    await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
     ref = (await client.post(f"/orders/{o['id']}/payment/select", headers=cust_h, json={"method": "upi"})).json()["provider_reference"]
     raw, h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": o["total_amount"]})
     await client.post("/webhooks/upi", content=raw, headers=h)
+    await client.post(f"/orders/{o['id']}/kitchen/accept", headers=kit_h)
     await client.post(f"/orders/{o['id']}/kitchen/prepare", headers=kit_h)
     await client.post(f"/orders/{o['id']}/kitchen/ready", headers=kit_h)
 
