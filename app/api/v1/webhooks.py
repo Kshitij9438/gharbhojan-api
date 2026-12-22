@@ -228,7 +228,17 @@ async def upi_payment_webhook(
             enqueue_kitchen_timeout = False
             payment.status = PaymentStatus.FAILED
             if order.status == OrderStatus.PAYMENT_PENDING:
-                order.payment_status = PaymentStatus.FAILED
+                other_pending = (
+                    await db.execute(
+                        select(Payment.id).where(
+                            Payment.order_id == order.id,
+                            Payment.status == PaymentStatus.PENDING,
+                            Payment.id != payment.id,
+                        )
+                    )
+                ).scalars().first()
+                if other_pending is None:
+                    order.payment_status = PaymentStatus.FAILED
             db.add(
                 OrderEvent(
                     order_id=order.id,

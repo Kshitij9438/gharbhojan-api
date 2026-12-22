@@ -108,6 +108,14 @@ async def create_ticket(
             kitchen = (await db.execute(select(Kitchen).where(Kitchen.owner_id == user.id))).scalar_one_or_none()
             if not kitchen or order.kitchen_id != kitchen.id:
                 raise HTTPException(status_code=403, detail="Cannot open a ticket for another kitchen's order")
+    if body.kitchen_id is not None:
+        kitchen_exists = (await db.execute(select(Kitchen.id).where(Kitchen.id == body.kitchen_id))).scalar_one_or_none()
+        if not kitchen_exists:
+            raise HTTPException(status_code=404, detail="Referenced kitchen not found")
+    if body.review_id is not None:
+        review_exists = (await db.execute(select(Review.id).where(Review.id == body.review_id))).scalar_one_or_none()
+        if not review_exists:
+            raise HTTPException(status_code=404, detail="Referenced review not found")
 
     ticket = SupportTicket(
         ticket_code=f"SUP-{secrets.token_hex(3).upper()}",

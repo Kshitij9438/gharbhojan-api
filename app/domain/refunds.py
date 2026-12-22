@@ -1,3 +1,4 @@
+import uuid
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -10,7 +11,7 @@ from app.domain.subscriptions import (
 from app.models import Order, Payment, PaymentMethod, PaymentStatus, Refund
 
 
-async def expire_pending_payments(db: AsyncSession, *, order_id) -> int:
+async def expire_pending_payments(db: AsyncSession, *, order_id: uuid.UUID) -> int:
     """Mark any still-pending payment intents for an order as expired (caller commits)."""
     pending = (
         await db.execute(

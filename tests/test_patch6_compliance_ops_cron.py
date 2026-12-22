@@ -381,6 +381,10 @@ async def test_cron_safety_net_sweeps_overdue_orders_and_subscriptions(client, s
     assert swept["unpaid_orders"] == 1
     assert swept["unpaid_subscriptions"] == 1
 
+    await fake_arq.run_immediate()
+    o1_refunds = (await client.get(f"/orders/{o1['id']}/refunds", headers=cust_h)).json()
+    assert len(o1_refunds) == 1 and o1_refunds[0]["status"] == "completed"
+
     assert (await client.get(f"/orders/{o1['id']}", headers=cust_h)).json()["status"] == OrderStatus.REJECTED.value
     assert (await client.get(f"/orders/{o2['id']}", headers=cust_h)).json()["status"] == OrderStatus.CANCELLED.value
     mine = (await client.get("/subscriptions/mine", headers=cust_h)).json()

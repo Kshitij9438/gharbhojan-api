@@ -37,13 +37,9 @@ async def test_order_lifecycle_payment_gate_hmac_and_privacy(client, seed_base, 
     order_id = order["id"]
     assert "line1" in order["delivery_address_snapshot"]
 
-    # INT-004 (Bug 7): Kitchen cannot see customer line1, landmark, lat, or lng
-    kit_view = (await client.get(f"/orders/{order_id}", headers=kit_h)).json()
-    snap = kit_view["delivery_address_snapshot"]
-    assert set(snap.keys()) == {"area", "city", "pincode"}
-
-    # Payment-first flow: order starts in payment_pending; kitchen does not see or get notified until payment completes
+    # Payment-first flow: order starts in payment_pending; kitchen cannot see it or get notified until paid
     assert order["status"] == "payment_pending"
+    assert (await client.get(f"/orders/{order_id}", headers=kit_h)).status_code == 404
     assert order_id not in [o["id"] for o in (await client.get("/orders", headers=kit_h)).json()]
     assert (await client.get("/notifications", headers=kit_h)).json() == []
     assert (await client.post(f"/orders/{order_id}/kitchen/accept", headers=kit_h)).status_code == 409
@@ -70,6 +66,12 @@ async def test_order_lifecycle_payment_gate_hmac_and_privacy(client, seed_base, 
     raw_ok, ok_h = sign_upi_webhook({"provider_reference": ref, "status": "succeeded", "amount": order["total_amount"]})
     wh1 = await client.post("/webhooks/upi", content=raw_ok, headers=ok_h)
     assert wh1.status_code == 200 and wh1.json()["order_status"] == "waiting_acceptance"
+
+    # INT-004 (Bug 7): Kitchen can now view the paid order, with customer doorstep fields redacted
+    kit_view = (await client.get(f"/orders/{order_id}", headers=kit_h)).json()
+    snap = kit_view["delivery_address_snapshot"]
+    assert set(snap.keys()) == {"area", "city", "pincode"}
+
     wh2 = await client.post("/webhooks/upi", content=raw_ok, headers=ok_h)
     assert wh2.status_code == 200 and wh2.json()["status"] == "already_processed"
     kit_notifs = (await client.get("/notifications", headers=kit_h)).json()
@@ -219,6 +221,9 @@ async def test_ist_service_date_capacity_and_timeout_workers(client, seed_base, 
     await db_session.commit()
 
     assert await expire_unaccepted_order({"redis": fake_arq}, order1_id) == "rejected"
+    await fake_arq.run_immediate()
+    r1_refunds = (await client.get(f"/orders/{order1_id}/refunds", headers=cust_h)).json()
+    assert len(r1_refunds) == 1 and r1_refunds[0]["status"] == "completed"
     incidents = (await db_session.execute(select(KitchenIncident))).scalars().all()
     assert len(incidents) == 1 and incidents[0].incident_type.value == "acceptance_timeout"
 

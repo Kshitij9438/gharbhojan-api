@@ -47,7 +47,12 @@ def match_rate_limit_rule(method: str, path: str, cfg: Settings) -> RateLimitRul
             window_seconds=60,
             key_by_user=False,
         )
-    if clean in ("/api/v1/orders", "/api/v1/subscriptions"):
+    if clean in (
+        "/api/v1/orders",
+        "/api/v1/orders/quote",
+        "/api/v1/subscriptions",
+        "/api/v1/uploads/presign",
+    ):
         return RateLimitRule(
             bucket="orders",
             limit=cfg.rate_limit_orders_per_minute,

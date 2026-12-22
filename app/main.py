@@ -173,7 +173,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             db_ok = (await db.execute(text("SELECT 1"))).scalar_one() == 1
             redis_ok = await request.app.state.redis.ping()
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Dependency check failed: {exc}") from exc
+            logger.exception("health_check_failed")
+            raise HTTPException(status_code=503, detail="Dependency check failed") from exc
 
         return {"status": "ok", "postgres": db_ok, "redis": redis_ok}
 

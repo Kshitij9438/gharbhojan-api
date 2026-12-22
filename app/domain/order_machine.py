@@ -123,7 +123,7 @@ def kitchen_cancel_post_acceptance(order: Order, reason: str) -> bool:
         OrderStatus.PAYMENT_PENDING,
         OrderStatus.PAYMENT_CONFIRMED,
         OrderStatus.PREPARING,
-    ):
+    ) or (order.status == OrderStatus.PAYMENT_PENDING and order.accepted_at is None):
         raise DomainRuleError("INVALID_STATE", f"Kitchen cannot cancel order in state '{order.status}'")
     order.status = OrderStatus.CANCELLED
     order.failure_reason = f"Cancelled by kitchen: {reason}"
